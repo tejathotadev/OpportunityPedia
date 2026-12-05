@@ -88,6 +88,13 @@ class TtlResponseCache:
         with self._lock:
             self._store.clear()
 
+    def invalidate_user(self, auth_digest: str) -> None:
+        prefix = f"{auth_digest}:"
+        with self._lock:
+            stale = [k for k in self._store if k.startswith(prefix)]
+            for k in stale:
+                self._store.pop(k, None)
+
     def stats(self) -> dict[str, Any]:
         with self._lock:
             return {"entries": len(self._store), "ttlSeconds": self.ttl_seconds}
@@ -100,8 +107,11 @@ def cache_stats() -> dict[str, Any]:
     return _cache.stats()
 
 
-def invalidate_response_cache() -> None:
-    _cache.clear()
+def invalidate_response_cache(auth_digest: str | None = None) -> None:
+    if auth_digest:
+        _cache.invalidate_user(auth_digest)
+    else:
+        _cache.clear()
 
 
 def _is_cacheable(method: str, path: str) -> bool:
@@ -141,7 +151,9 @@ class ResponseCacheMiddleware:
             if request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"} and request.url.path.startswith(
                 "/api/"
             ):
-                invalidate_response_cache()
+                auth = request.headers.get("authorization") or ""
+                auth_digest = hashlib.sha256(auth.encode("utf-8")).hexdigest()[:24] if auth else None
+                invalidate_response_cache(auth_digest)
             await self.app(scope, receive, send)
             return
 

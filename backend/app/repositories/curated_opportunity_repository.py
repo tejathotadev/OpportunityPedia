@@ -11,62 +11,9 @@ from app.db.connection import connect_database, transaction
 from app.db.schema import Tables
 
 
-def _ensure_tables(cur) -> None:
-    cur.execute(
-        f"""
-        CREATE TABLE IF NOT EXISTS {Tables.curated_opportunities} (
-          id                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-          category            text NOT NULL CHECK (category IN ('commercial', 'government')),
-          opportunity_type    text NOT NULL,
-          company             text NOT NULL DEFAULT '',
-          title               text NOT NULL,
-          location            text NOT NULL DEFAULT '',
-          engagement          text,
-          duration            text,
-          openings            integer,
-          experience          text,
-          skills              jsonb NOT NULL DEFAULT '[]'::jsonb,
-          technologies        jsonb NOT NULL DEFAULT '[]'::jsonb,
-          vendor_looking_for  text,
-          partnership_model   text,
-          client_industry     text,
-          candidate_requirement text,
-          contact_name        text,
-          contact_email       text,
-          source              text NOT NULL DEFAULT 'LinkedIn',
-          source_url          text,
-          priority            text NOT NULL DEFAULT 'very_hot'
-                                CHECK (priority = 'very_hot'),
-          description         text NOT NULL DEFAULT '',
-          detected_at         timestamptz NOT NULL DEFAULT now(),
-          status              text NOT NULL DEFAULT 'active'
-                                CHECK (status IN ('active', 'archived')),
-          payload             jsonb NOT NULL DEFAULT '{{}}'::jsonb,
-          created_by          bigint,
-          created_at          timestamptz NOT NULL DEFAULT now(),
-          updated_at          timestamptz NOT NULL DEFAULT now()
-        )
-        """
-    )
-    cur.execute(
-        f"""
-        CREATE TABLE IF NOT EXISTS {Tables.curated_opportunity_visibility} (
-          opportunity_id  uuid NOT NULL
-                            REFERENCES {Tables.curated_opportunities} (id) ON DELETE CASCADE,
-          workspace_id    bigint NOT NULL,
-          created_at      timestamptz NOT NULL DEFAULT now(),
-          released_at     timestamptz,
-          PRIMARY KEY (opportunity_id, workspace_id)
-        )
-        """
-    )
-    cur.execute(
-        f"""
-        ALTER TABLE {Tables.curated_opportunity_visibility}
-          ADD COLUMN IF NOT EXISTS released_at timestamptz
-        """
-    )
-
+def _ensure_tables(_cur) -> None:
+    """No-op: schema is managed through migrations."""
+    pass
 
 def _as_list(value: Any) -> list[str]:
     if value is None:

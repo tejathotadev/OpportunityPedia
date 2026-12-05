@@ -9,48 +9,9 @@ from app.db.schema import Tables
 _ready = False
 
 
-def _ensure_tables(cur) -> None:
-    global _ready
-    if _ready:
-        return
-    cur.execute(
-        f"""
-        CREATE TABLE IF NOT EXISTS {Tables.naics_codes} (
-          code          text PRIMARY KEY,
-          title         text NOT NULL,
-          sector_code   text NOT NULL,
-          sector_title  text NOT NULL,
-          group_code    text NOT NULL,
-          group_title   text NOT NULL,
-          is_active     boolean NOT NULL DEFAULT TRUE,
-          created_at    timestamptz NOT NULL DEFAULT now()
-        )
-        """
-    )
-    cur.execute(
-        f"""
-        CREATE INDEX IF NOT EXISTS ix_naics_codes_sector
-          ON {Tables.naics_codes} (sector_code, group_code, code)
-        """
-    )
-    cur.execute(
-        f"""
-        CREATE TABLE IF NOT EXISTS {Tables.user_naics_codes} (
-          user_id     bigint NOT NULL REFERENCES {Tables.users} (id) ON DELETE CASCADE,
-          naics_code  text NOT NULL REFERENCES {Tables.naics_codes} (code) ON DELETE CASCADE,
-          created_at  timestamptz NOT NULL DEFAULT now(),
-          PRIMARY KEY (user_id, naics_code)
-        )
-        """
-    )
-    cur.execute(
-        f"""
-        CREATE INDEX IF NOT EXISTS ix_user_naics_user
-          ON {Tables.user_naics_codes} (user_id)
-        """
-    )
-    _ready = True
-
+def _ensure_tables(_cur) -> None:
+    """No-op: schema is managed through migrations."""
+    pass
 
 def seed_catalog() -> int:
     """Upsert registered sector seeds. Safe to call on every admin catalog load."""

@@ -16,35 +16,9 @@ from app.db.schema import Tables
 _ready = False
 
 
-def _ensure(cur) -> None:
-    global _ready
-    if _ready:
-        return
-    cur.execute(
-        f"""
-        CREATE TABLE IF NOT EXISTS {Tables.radar_runs} (
-          id                bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-          user_id           bigint NOT NULL REFERENCES {Tables.users} (id) ON DELETE CASCADE,
-          memory_run_id     bigint,
-          status            text NOT NULL DEFAULT 'running',
-          boards_run        integer NOT NULL DEFAULT 0,
-          jobs_found        integer NOT NULL DEFAULT 0,
-          new_count         integer NOT NULL DEFAULT 0,
-          notes             text,
-          new_items         jsonb NOT NULL DEFAULT '[]'::jsonb,
-          created_at        timestamptz NOT NULL DEFAULT now(),
-          finished_at       timestamptz
-        )
-        """
-    )
-    cur.execute(
-        f"""
-        CREATE INDEX IF NOT EXISTS ix_radar_runs_user_created
-          ON {Tables.radar_runs} (user_id, created_at DESC)
-        """
-    )
-    _ready = True
-
+def _ensure(_cur) -> None:
+    """No-op: schema is managed through migrations."""
+    pass
 
 def insert_running(*, user_id: int, memory_run_id: int) -> int:
     with connect_database() as conn:

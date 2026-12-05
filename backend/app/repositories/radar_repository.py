@@ -349,26 +349,35 @@ def count_runs_since(user_id: int, since: Any) -> int:
 
 
 def list_jobs_for_user(user_id: int, *, limit: int = 500) -> list[dict[str, Any]]:
-    """Commercial rows may be capped; SAM notices are always included."""
+    """Commercial rows capped at SQL level; SAM notices always included."""
     with connect_database() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 f"""
-                SELECT id, user_id, run_id, provider, board_token, board_name,
-                       external_job_id, title, location, department, url,
-                       posted_at, updated_at, requisition_id, heat, signal_type,
-                       naics, category, detail, created_at
-                FROM {Tables.radar_jobs}
-                WHERE user_id = %s
-                ORDER BY board_name NULLS LAST, title NULLS LAST
+                (
+                    SELECT id, user_id, run_id, provider, board_token, board_name,
+                           external_job_id, title, location, department, url,
+                           posted_at, updated_at, requisition_id, heat, signal_type,
+                           naics, category, detail, created_at
+                    FROM {Tables.radar_jobs}
+                    WHERE user_id = %s AND provider = 'sam_gov'
+                    ORDER BY board_name NULLS LAST, title NULLS LAST
+                )
+                UNION ALL
+                (
+                    SELECT id, user_id, run_id, provider, board_token, board_name,
+                           external_job_id, title, location, department, url,
+                           posted_at, updated_at, requisition_id, heat, signal_type,
+                           naics, category, detail, created_at
+                    FROM {Tables.radar_jobs}
+                    WHERE user_id = %s AND provider <> 'sam_gov'
+                    ORDER BY board_name NULLS LAST, title NULLS LAST
+                    LIMIT %s
+                )
                 """,
-                (user_id,),
+                (user_id, user_id, max(1, limit)),
             )
-            mine = [dict(row) for row in cur.fetchall() or []]
-
-    sam = [row for row in mine if str(row.get("provider") or "") == "sam_gov"]
-    other = [row for row in mine if str(row.get("provider") or "") != "sam_gov"]
-    return other[: max(1, limit)] + sam
+            return [dict(row) for row in cur.fetchall() or []]
 
 
 def list_vendors_for_user(user_id: int, *, limit: int = 500) -> list[dict[str, Any]]:

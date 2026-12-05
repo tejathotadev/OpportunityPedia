@@ -5,6 +5,7 @@
 -- Do NOT enable these tables for the anon key / browser. FastAPI only.
 
 create extension if not exists citext;
+create extension if not exists pg_trgm;
 
 -- ---------------------------------------------------------------------------
 -- users: platform_admin | customer (buyers + demo)
@@ -341,7 +342,19 @@ create index if not exists ix_radar_jobs_user_external
   on public.radar_jobs (user_id, external_job_id);
 
 create index if not exists ix_radar_jobs_user_provider
-  on public.radar_jobs (user_id, provider);
+  on public.radar_jobs (user_id, provider);
+
+create index if not exists ix_radar_jobs_user_provider_heat
+  on public.radar_jobs (user_id, provider, heat);
+
+create index if not exists ix_radar_jobs_user_posted_at
+  on public.radar_jobs (user_id, posted_at desc nulls last);
+
+create index if not exists ix_radar_jobs_title_trgm
+  on public.radar_jobs using gin (title gin_trgm_ops);
+
+create index if not exists ix_radar_jobs_board_name_trgm
+  on public.radar_jobs using gin (board_name gin_trgm_ops);
 
 create table if not exists public.radar_vendors (
   id                    bigint generated always as identity primary key,

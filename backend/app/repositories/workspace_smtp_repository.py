@@ -12,32 +12,8 @@ _ENSURED = False
 
 
 def _ensure_table() -> None:
-    global _ENSURED
-    if _ENSURED:
-        return
-    with connect_database() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                f"""
-                CREATE TABLE IF NOT EXISTS {Tables.workspace_smtp_settings} (
-                  workspace_id        bigint PRIMARY KEY REFERENCES {Tables.users} (id) ON DELETE CASCADE,
-                  host                text NOT NULL,
-                  port                integer NOT NULL DEFAULT 587
-                                        CHECK (port > 0 AND port < 65536),
-                  username            text NOT NULL,
-                  password_encrypted  text NOT NULL,
-                  from_email          text NOT NULL,
-                  from_name           text,
-                  use_ssl             boolean NOT NULL DEFAULT false,
-                  enabled             boolean NOT NULL DEFAULT true,
-                  updated_by          bigint REFERENCES {Tables.users} (id) ON DELETE SET NULL,
-                  created_at          timestamptz NOT NULL DEFAULT now(),
-                  updated_at          timestamptz NOT NULL DEFAULT now()
-                )
-                """
-            )
-    _ENSURED = True
-
+    """No-op: schema is managed through migrations."""
+    pass
 
 def _iso(value: Any) -> str | None:
     if value is None:

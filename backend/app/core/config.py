@@ -148,8 +148,8 @@ class Settings:
         "yes",
     }
     LOG_LEVEL: str = (os.getenv("LOG_LEVEL") or "INFO").strip() or "INFO"
-    DB_POOL_MIN_SIZE: int = int(os.getenv("DB_POOL_MIN_SIZE", "1") or "1")
-    DB_POOL_MAX_SIZE: int = int(os.getenv("DB_POOL_MAX_SIZE", "10") or "10")
+    DB_POOL_MIN_SIZE: int = int(os.getenv("DB_POOL_MIN_SIZE", "2") or "2")
+    DB_POOL_MAX_SIZE: int = int(os.getenv("DB_POOL_MAX_SIZE", "20") or "20")
 
     # Platform-wide Gemini key (AI outreach drafts). Empty = feature disabled.
     GEMINI_API_KEY: str = (os.getenv("GEMINI_API_KEY") or "").strip()

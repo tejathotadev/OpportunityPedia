@@ -12,67 +12,73 @@ from typing import Any
 
 from psycopg.types.json import Json
 
-from app.db.connection import connect_database
+from app.db.connection import connect_database, transaction
 from app.db.schema import Tables
 
 
 def upsert_details(user_id: int, rows: list[dict[str, Any]]) -> None:
     if not rows:
         return
-    with connect_database() as conn:
+    prepared: list[tuple[Any, ...]] = []
+    for row in rows:
+        notice_id = str(row.get("notice_id") or "").strip()
+        if not notice_id:
+            continue
+        detail = row.get("detail") or {}
+        if not isinstance(detail, dict):
+            detail = {}
+        prepared.append(
+            (
+                user_id,
+                notice_id,
+                (row.get("title") or "")[:512] or None,
+                row.get("provider"),
+                row.get("board_token"),
+                row.get("board_name"),
+                row.get("location"),
+                row.get("department"),
+                row.get("url"),
+                row.get("posted_at"),
+                row.get("deadline"),
+                row.get("requisition_id"),
+                row.get("heat"),
+                row.get("signal_type"),
+                row.get("naics"),
+                row.get("category"),
+                Json(detail),
+            )
+        )
+    if not prepared:
+        return
+    with transaction() as conn:
         with conn.cursor() as cur:
-            for row in rows:
-                notice_id = str(row.get("notice_id") or "").strip()
-                if not notice_id:
-                    continue
-                detail = row.get("detail") or {}
-                if not isinstance(detail, dict):
-                    detail = {}
-                cur.execute(
-                    f"""
-                    INSERT INTO {Tables.opportunity_details}
-                        (user_id, notice_id, title, provider, board_token, board_name,
-                         location, department, url, posted_at, deadline, requisition_id,
-                         heat, signal_type, naics, category, detail)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (user_id, notice_id) DO UPDATE SET
-                        title = EXCLUDED.title,
-                        provider = EXCLUDED.provider,
-                        board_token = EXCLUDED.board_token,
-                        board_name = EXCLUDED.board_name,
-                        location = EXCLUDED.location,
-                        department = EXCLUDED.department,
-                        url = EXCLUDED.url,
-                        posted_at = EXCLUDED.posted_at,
-                        deadline = EXCLUDED.deadline,
-                        requisition_id = EXCLUDED.requisition_id,
-                        heat = EXCLUDED.heat,
-                        signal_type = EXCLUDED.signal_type,
-                        naics = EXCLUDED.naics,
-                        category = EXCLUDED.category,
-                        detail = EXCLUDED.detail,
-                        updated_at = now()
-                    """,
-                    (
-                        user_id,
-                        notice_id,
-                        (row.get("title") or "")[:512] or None,
-                        row.get("provider"),
-                        row.get("board_token"),
-                        row.get("board_name"),
-                        row.get("location"),
-                        row.get("department"),
-                        row.get("url"),
-                        row.get("posted_at"),
-                        row.get("deadline"),
-                        row.get("requisition_id"),
-                        row.get("heat"),
-                        row.get("signal_type"),
-                        row.get("naics"),
-                        row.get("category"),
-                        Json(detail),
-                    ),
-                )
+            cur.executemany(
+                f"""
+                INSERT INTO {Tables.opportunity_details}
+                    (user_id, notice_id, title, provider, board_token, board_name,
+                     location, department, url, posted_at, deadline, requisition_id,
+                     heat, signal_type, naics, category, detail)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (user_id, notice_id) DO UPDATE SET
+                    title = EXCLUDED.title,
+                    provider = EXCLUDED.provider,
+                    board_token = EXCLUDED.board_token,
+                    board_name = EXCLUDED.board_name,
+                    location = EXCLUDED.location,
+                    department = EXCLUDED.department,
+                    url = EXCLUDED.url,
+                    posted_at = EXCLUDED.posted_at,
+                    deadline = EXCLUDED.deadline,
+                    requisition_id = EXCLUDED.requisition_id,
+                    heat = EXCLUDED.heat,
+                    signal_type = EXCLUDED.signal_type,
+                    naics = EXCLUDED.naics,
+                    category = EXCLUDED.category,
+                    detail = EXCLUDED.detail,
+                    updated_at = now()
+                """,
+                prepared,
+            )
 
 
 def list_for_user(user_id: int, *, limit: int = 2000) -> list[dict[str, Any]]:

@@ -11,21 +11,42 @@ from typing import Any
 
 from psycopg.types.json import Json
 
-from app.db.connection import connect_database
+from app.db.connection import connect_database, transaction
 from app.db.schema import Tables
 
 
 def replace_for_user(user_id: int, rows: list[dict[str, Any]]) -> None:
     """Upsert current commercial companies and drop stale ones for this user."""
-    with connect_database() as conn:
+    keep_ids: list[str] = []
+    prepared: list[tuple[Any, ...]] = []
+    for row in rows:
+        company_id = str(row.get("company_id") or "").strip()
+        if not company_id:
+            continue
+        keep_ids.append(company_id)
+        prepared.append(
+            (
+                user_id,
+                company_id,
+                str(row.get("company_name") or company_id)[:256],
+                int(row.get("total_openings") or 0),
+                str(row.get("highest_temperature") or "hot"),
+                int(row.get("very_hot") or 0),
+                int(row.get("hot") or 0),
+                row.get("industry"),
+                row.get("location"),
+                row.get("country"),
+                Json(row.get("team_breakdown") or []),
+                Json(row.get("facets") or {}),
+                Json(row.get("atoms") or []),
+                row.get("last_detected_at"),
+            )
+        )
+
+    with transaction() as conn:
         with conn.cursor() as cur:
-            keep_ids: list[str] = []
-            for row in rows:
-                company_id = str(row.get("company_id") or "").strip()
-                if not company_id:
-                    continue
-                keep_ids.append(company_id)
-                cur.execute(
+            if prepared:
+                cur.executemany(
                     f"""
                     INSERT INTO {Tables.company_hiring_signals}
                         (user_id, company_id, company_name, total_openings,
@@ -49,32 +70,16 @@ def replace_for_user(user_id: int, rows: list[dict[str, Any]]) -> None:
                         scanned_at = now(),
                         updated_at = now()
                     """,
-                    (
-                        user_id,
-                        company_id,
-                        str(row.get("company_name") or company_id)[:256],
-                        int(row.get("total_openings") or 0),
-                        str(row.get("highest_temperature") or "hot"),
-                        int(row.get("very_hot") or 0),
-                        int(row.get("hot") or 0),
-                        row.get("industry"),
-                        row.get("location"),
-                        row.get("country"),
-                        Json(row.get("team_breakdown") or []),
-                        Json(row.get("facets") or {}),
-                        Json(row.get("atoms") or []),
-                        row.get("last_detected_at"),
-                    ),
+                    prepared,
                 )
 
             if keep_ids:
-                placeholders = ", ".join(["%s"] * len(keep_ids))
                 cur.execute(
                     f"""
                     DELETE FROM {Tables.company_hiring_signals}
-                    WHERE user_id = %s AND company_id NOT IN ({placeholders})
+                    WHERE user_id = %s AND company_id != ALL(%s)
                     """,
-                    (user_id, *keep_ids),
+                    (user_id, keep_ids),
                 )
             else:
                 cur.execute(
