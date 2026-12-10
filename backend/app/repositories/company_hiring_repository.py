@@ -7,12 +7,75 @@ outreach filters still work after logout / process restart.
 from __future__ import annotations
 
 import json
+import re
+from datetime import date, datetime, timezone
 from typing import Any
 
 from psycopg.types.json import Json
 
 from app.db.connection import connect_database, transaction
 from app.db.schema import Tables
+
+_EPOCH_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+_DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
+
+def _coerce_timestamp(value: Any) -> datetime | None:
+    """Normalize ISO strings, dates, datetimes, and 10/13-digit epochs to UTC datetime."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        dt = value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+        return dt if 1900 <= dt.year <= 2200 else None
+    if isinstance(value, date):
+        dt = datetime.combine(value, datetime.min.time(), tzinfo=timezone.utc)
+        return dt if 1900 <= dt.year <= 2200 else None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if num < 1e8 or num > 1e14:
+            return None
+        seconds = num / 1000.0 if num >= 1e11 else num
+        try:
+            dt = datetime.fromtimestamp(seconds, tz=timezone.utc)
+            return dt if 1970 <= dt.year <= 2200 else None
+        except (ValueError, OverflowError, OSError):
+            return None
+
+    text = str(value).strip()
+    if not text:
+        return None
+    if _EPOCH_NUM_RE.fullmatch(text):
+        try:
+            num = float(text)
+        except ValueError:
+            return None
+        if num < 1e8 or num > 1e14:
+            return None
+        seconds = num / 1000.0 if num >= 1e11 else num
+        try:
+            dt = datetime.fromtimestamp(seconds, tz=timezone.utc)
+            return dt if 1970 <= dt.year <= 2200 else None
+        except (ValueError, OverflowError, OSError):
+            return None
+
+    cleaned = text.replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return dt if 1900 <= dt.year <= 2200 else None
+    except ValueError:
+        pass
+
+    if _DATE_PREFIX_RE.match(cleaned):
+        try:
+            dt = datetime.combine(date.fromisoformat(cleaned[:10]), datetime.min.time(), tzinfo=timezone.utc)
+            return dt if 1900 <= dt.year <= 2200 else None
+        except ValueError:
+            return None
+    return None
 
 
 def replace_for_user(user_id: int, rows: list[dict[str, Any]]) -> None:
@@ -39,7 +102,7 @@ def replace_for_user(user_id: int, rows: list[dict[str, Any]]) -> None:
                 Json(row.get("team_breakdown") or []),
                 Json(row.get("facets") or {}),
                 Json(row.get("atoms") or []),
-                row.get("last_detected_at"),
+                _coerce_timestamp(row.get("last_detected_at")),
             )
         )
 

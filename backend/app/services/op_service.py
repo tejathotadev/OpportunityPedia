@@ -113,13 +113,49 @@ _TYPE_BY_SIGNAL = {
 _VISIBLE_TEMPERATURES = ("very_hot", "hot")
 
 
+_EPOCH_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+
+
+def _epoch_to_dt(value: Any) -> datetime | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+    else:
+        text = str(value or "").strip()
+        if not text or not _EPOCH_NUM_RE.fullmatch(text):
+            return None
+        try:
+            num = float(text)
+        except ValueError:
+            return None
+    if num < 1e8 or num > 1e14:
+        return None
+    seconds = num / 1000.0 if num >= 1e11 else num
+    try:
+        dt = datetime.fromtimestamp(seconds, tz=timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+    if dt.year < 1970 or dt.year > 2200:
+        return None
+    return dt
+
+
 def _iso(value: Any) -> str | None:
     if value is None:
         return None
     if isinstance(value, datetime):
-        return value.astimezone(timezone.utc).isoformat(timespec="seconds")
+        dt = value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+        return dt.isoformat(timespec="seconds")
+    if isinstance(value, date):
+        return datetime.combine(value, datetime.min.time(), tzinfo=timezone.utc).isoformat(timespec="seconds")
+    epoch_dt = _epoch_to_dt(value)
+    if epoch_dt is not None:
+        return epoch_dt.isoformat(timespec="seconds")
     text = str(value).strip()
-    return text or None
+    if not text or _EPOCH_NUM_RE.fullmatch(text):
+        return None
+    return text
 
 
 def _temperature(heat: Any) -> str:
@@ -742,28 +778,42 @@ def _opportunities(user_id: int) -> list[dict[str, Any]]:
 def _apply_outreach_state(
     user_id: int, items: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """Overlay persisted outreach onto mapped opportunities."""
+    """Overlay persisted outreach + CRM notes/follow-up onto mapped opportunities."""
     try:
-        from app.repositories import outreach_repository
+        from app.repositories import crm_repository, outreach_repository
 
         latest = outreach_repository.latest_sent_by_opportunity(user_id=user_id)
+        crm_states = crm_repository.map_states_for_user(user_id)
     except Exception:
         return items
-    if not latest:
+    if not latest and not crm_states:
         return items
     out: list[dict[str, Any]] = []
     for item in items:
         row = dict(item)
-        sent = latest.get(str(row.get("id") or ""))
-        if not sent and row.get("companyId"):
+        oid = str(row.get("id") or "")
+        sent = latest.get(oid)
+        crm = crm_states.get(oid)
+        if row.get("companyId"):
             token = str(row["companyId"])
-            sent = latest.get(f"company:{token}") or latest.get(token)
+            if not sent:
+                sent = latest.get(f"company:{token}") or latest.get(token)
+            if not crm:
+                crm = crm_states.get(f"company:{token}") or crm_states.get(token)
         if sent:
             row["outreachStatus"] = "contacted"
             row["lastContactedAt"] = sent.get("sentAt")
             row["lastContactedById"] = sent.get("senderId")
             row["lastContactedByName"] = sent.get("senderName")
             row["lastContactChannel"] = sent.get("channel") or "email"
+        if crm:
+            if crm.get("notes") is not None:
+                row["notes"] = crm["notes"]
+            if crm.get("followUpAt"):
+                row["followUpAt"] = crm["followUpAt"]
+                row["followUpDueAt"] = crm["followUpAt"]
+                if not sent or (crm.get("updatedAt") or "") >= (sent.get("sentAt") or ""):
+                    row["outreachStatus"] = "follow_up_required"
         out.append(row)
     return out
 
@@ -1578,7 +1628,9 @@ def build_company_hiring_snapshots(user_id: int) -> list[dict[str, Any]]:
                     "flexibilities": _facet_buckets(items, "workplaceFlexibility"),
                 },
                 "atoms": atoms,
-                "last_detected_at": row.get("lastDetectedAt") or items[0].get("detectedAt"),
+                "last_detected_at": _iso(
+                    _parse_dt(row.get("lastDetectedAt") or items[0].get("detectedAt"))
+                ),
             }
         )
     return snapshots
@@ -1863,15 +1915,24 @@ def _agency_rollup(user_id: int) -> list[dict[str, Any]]:
 
     live = sorted({str(s.get("collector")) for s in enabled_sources()})
     sql_rows = radar_repository.list_agency_rollup_rows(user_id, live)
+    try:
+        from app.repositories import assignment_repository, outreach_repository
+
+        assigned_counts = assignment_repository.count_by_company(user_id)
+        outreach_counts = outreach_repository.count_sent_by_company(user_id=user_id)
+    except Exception:
+        assigned_counts = {}
+        outreach_counts = {}
     rows: list[dict[str, Any]] = []
     for r in sql_rows:
+        cid = str(r["company_id"])
         very_hot = int(r.get("very_hot") or 0)
         hot = int(r.get("hot") or 0)
         is_hiring = bool(r.get("is_hiring"))
         location = str(r.get("location") or "United States")
         rows.append(
             {
-                "id": str(r["company_id"]),
+                "id": cid,
                 "name": str(r["company_name"]),
                 "industry": str(r.get("industry") or ("Hiring" if is_hiring else "Employment Services")),
                 "location": location,
@@ -1886,8 +1947,8 @@ def _agency_rollup(user_id: int) -> list[dict[str, Any]]:
                 "activeOpportunities": int(r.get("active_opportunities") or 0),
                 "veryHot": very_hot,
                 "hot": hot,
-                "assignedOpportunities": 0,
-                "teamContacts": 0,
+                "assignedOpportunities": int(assigned_counts.get(cid, 0)),
+                "teamContacts": int(outreach_counts.get(cid, 0)),
                 "highestTemperature": "very_hot" if very_hot > 0 else "hot",
                 "lastActivityAt": _iso(r.get("last_activity_at")),
             }
@@ -2052,6 +2113,23 @@ def dashboard_metrics(
         1 for lead in mine if lead.get("outreachStatus") in {None, "not_contacted"}
     )
 
+    contacted_this_week = 0
+    contacted_by_me_this_week = 0
+    try:
+        from app.repositories import outreach_repository, user_repository
+
+        actor_pk = int(actor_id if actor_id is not None else user_id)
+        actor_row = user_repository.find_by_id(actor_pk) or {}
+        actor_email = str(actor_row.get("email") or "").strip() or None
+        contacted_this_week, contacted_by_me_this_week = outreach_repository.count_sent_since(
+            user_id=user_id,
+            days=7,
+            sender_email=actor_email,
+        )
+    except Exception:
+        contacted_this_week = 0
+        contacted_by_me_this_week = 0
+
     return {
         "totalVendors": len(_agency_rollup(user_id)),
         "totalOpportunities": len(notices) + len(commercial_companies) + len(curated_items),
@@ -2075,8 +2153,8 @@ def dashboard_metrics(
         "hotUnassigned": total_openings,
         "assignedToMe": assigned_to_me,
         "assignedToMeNotContacted": assigned_to_me_not_contacted,
-        "contactedThisWeek": 0,
-        "contactedByMeThisWeek": 0,
+        "contactedThisWeek": contacted_this_week,
+        "contactedByMeThisWeek": contacted_by_me_this_week,
     }
 
 
@@ -2434,6 +2512,19 @@ def assign_opportunity(
             channel=None,
             conn=conn,
         )
+    try:
+        from app.services import notification_service
+
+        notification_service.notify_assignment(
+            workspace_id=user_id,
+            target_user_id=target_pk,
+            actor_user_id=actor_pk,
+            actor_name=actor_name,
+            opportunity_id=wanted,
+            opportunity_title=str(title),
+        )
+    except Exception:
+        pass
     refreshed = get_opportunity(user_id=user_id, opportunity_id=wanted)
     assert refreshed is not None
     return refreshed
@@ -2510,8 +2601,93 @@ def list_assignments(*, user_id: int, opportunity_id: str) -> dict[str, Any]:
     }
 
 
+def _initials(name: str) -> str:
+    parts = [p for p in str(name or "").strip().split() if p]
+    if not parts:
+        return "U"
+    if len(parts) == 1:
+        return parts[0][:2].upper()
+    return f"{parts[0][0]}{parts[1][0]}".upper()
+
+
 def team_ownership(*, user_id: int) -> dict[str, Any]:
-    return {"items": []}
+    from app.repositories import (
+        assignment_repository,
+        crm_repository,
+        outreach_repository,
+        user_repository,
+    )
+
+    try:
+        members = user_repository.list_workspace_members(user_id)
+    except Exception:
+        members = []
+    if not members:
+        owner = user_repository.find_by_id(user_id)
+        if owner:
+            members = [owner]
+
+    try:
+        owned = assignment_repository.map_for_user(user_id)
+    except Exception:
+        owned = {}
+    try:
+        latest_sent = outreach_repository.latest_sent_by_opportunity(user_id=user_id)
+    except Exception:
+        latest_sent = {}
+    try:
+        crm_states = crm_repository.map_states_for_user(user_id)
+    except Exception:
+        crm_states = {}
+    try:
+        sent_today = outreach_repository.count_sent_today_by_sender(user_id)
+    except Exception:
+        sent_today = {}
+
+    assigned_counts: dict[str, int] = {}
+    needs_counts: dict[str, int] = {}
+    followup_counts: dict[str, int] = {}
+    for opp_id, asg in owned.items():
+        uid = str(asg.get("assignedToId") or "")
+        if not uid:
+            continue
+        assigned_counts[uid] = assigned_counts.get(uid, 0) + 1
+        sent = latest_sent.get(opp_id)
+        crm = crm_states.get(opp_id)
+        is_followup = bool(
+            crm
+            and crm.get("followUpAt")
+            and (not sent or (crm.get("updatedAt") or "") >= (sent.get("sentAt") or ""))
+        )
+        if is_followup:
+            followup_counts[uid] = followup_counts.get(uid, 0) + 1
+        elif not sent:
+            needs_counts[uid] = needs_counts.get(uid, 0) + 1
+
+    items: list[dict[str, Any]] = []
+    for member in members:
+        uid = str(member["id"])
+        name = str(member.get("name") or member.get("email") or "User")
+        email = str(member.get("email") or "")
+        seat = str(member.get("seat_role") or "owner").strip().lower()
+        items.append(
+            {
+                "user": {
+                    "id": uid,
+                    "name": name,
+                    "initials": _initials(name),
+                    "email": email,
+                    "jobTitle": "Workspace Owner" if seat == "owner" else "Team Member",
+                    "company": member.get("company") or "",
+                    "phone": member.get("phone") or None,
+                },
+                "assigned": assigned_counts.get(uid, 0),
+                "needsOutreach": needs_counts.get(uid, 0),
+                "contactedToday": sent_today.get(email.strip().lower(), 0),
+                "followUps": followup_counts.get(uid, 0),
+            }
+        )
+    return {"items": items}
 
 
 def notifications(*, actor_id: int) -> dict[str, Any]:
@@ -2535,7 +2711,182 @@ def notifications_mark_all_read(*, actor_id: int) -> dict[str, Any]:
 
 
 def saved_views(*, user_id: int) -> dict[str, Any]:
-    return {"items": []}
+    from app.repositories import crm_repository
+
+    return {"items": crm_repository.list_saved_views(user_id)}
+
+
+def create_saved_view(
+    *, user_id: int, actor_id: int | None = None, payload: dict[str, Any]
+) -> dict[str, Any]:
+    from fastapi import HTTPException, status
+
+    from app.repositories import crm_repository
+
+    body = payload or {}
+    name = str(body.get("name") or "").strip()
+    if not name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Saved view name is required"
+        )
+    scope = str(body.get("scope") or "opportunities").strip() or "opportunities"
+    filters = body.get("filters")
+    if filters is not None and not isinstance(filters, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="filters must be an object"
+        )
+    actor_pk = int(actor_id if actor_id is not None else user_id)
+    return crm_repository.create_saved_view(
+        user_id=user_id,
+        created_by=actor_pk,
+        name=name[:120],
+        scope=scope[:60],
+        filters=filters or {},
+    )
+
+
+def delete_saved_view(*, user_id: int, view_id: str) -> dict[str, Any]:
+    from fastapi import HTTPException, status
+
+    from app.repositories import crm_repository
+
+    try:
+        vid = int(str(view_id).strip())
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid view id"
+        ) from exc
+    if not crm_repository.delete_saved_view(user_id=user_id, view_id=vid):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Saved view not found"
+        )
+    return {"ok": True, "id": str(vid)}
+
+
+def add_opportunity_note(
+    *,
+    user_id: int,
+    actor_id: int | None = None,
+    opportunity_id: str,
+    note: str,
+) -> dict[str, Any]:
+    from fastapi import HTTPException, status
+
+    from app.db.connection import transaction
+    from app.repositories import crm_repository, outreach_repository, user_repository
+
+    wanted = str(opportunity_id or "").strip()
+    if not wanted:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="opportunityId required")
+    cleaned = str(note or "").strip()
+    if not cleaned:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Note text is required")
+
+    found = get_opportunity(user_id=user_id, opportunity_id=wanted)
+    if not found:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Opportunity not found")
+
+    actor_pk = int(actor_id if actor_id is not None else user_id)
+    actor = user_repository.find_by_id(actor_pk) or {}
+    actor_name = str(actor.get("name") or "You")
+    title = found.get("title") or found.get("companyName") or wanted
+
+    with transaction() as conn:
+        crm_state = crm_repository.upsert_note(
+            user_id=user_id,
+            opportunity_id=wanted,
+            notes=cleaned,
+            updated_by=actor_pk,
+            conn=conn,
+        )
+        outreach_repository.create_activity(
+            user_id=user_id,
+            opportunity_id=wanted,
+            opportunity_title=title,
+            type="note",
+            actor_id=actor_pk,
+            actor_name=actor_name,
+            message=f"{actor_name} added a note.",
+            detail=cleaned[:280],
+            channel=None,
+            conn=conn,
+        )
+
+    refreshed = get_opportunity(user_id=user_id, opportunity_id=wanted)
+    if refreshed is not None:
+        refreshed["notes"] = crm_state.get("notes")
+        return refreshed
+    return {**found, "notes": crm_state.get("notes")}
+
+
+def mark_follow_up(
+    *,
+    user_id: int,
+    actor_id: int | None = None,
+    opportunity_id: str,
+    follow_up_at: str | None = None,
+) -> dict[str, Any]:
+    from fastapi import HTTPException, status
+
+    from app.db.connection import transaction
+    from app.repositories import crm_repository, outreach_repository, user_repository
+
+    wanted = str(opportunity_id or "").strip()
+    if not wanted:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="opportunityId required")
+
+    if follow_up_at is not None and str(follow_up_at).strip():
+        target_dt = _parse_dt(str(follow_up_at).strip())
+        if target_dt is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid followUpAt timestamp",
+            )
+    else:
+        target_dt = datetime.now(timezone.utc) + timedelta(days=1)
+
+    found = get_opportunity(user_id=user_id, opportunity_id=wanted)
+    if not found:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Opportunity not found")
+
+    actor_pk = int(actor_id if actor_id is not None else user_id)
+    actor = user_repository.find_by_id(actor_pk) or {}
+    actor_name = str(actor.get("name") or "You")
+    title = found.get("title") or found.get("companyName") or wanted
+
+    with transaction() as conn:
+        crm_state = crm_repository.upsert_follow_up(
+            user_id=user_id,
+            opportunity_id=wanted,
+            follow_up_at=target_dt,
+            updated_by=actor_pk,
+            conn=conn,
+        )
+        outreach_repository.create_activity(
+            user_id=user_id,
+            opportunity_id=wanted,
+            opportunity_title=title,
+            type="follow_up",
+            actor_id=actor_pk,
+            actor_name=actor_name,
+            message=f"{actor_name} marked follow-up required.",
+            detail=crm_state.get("followUpAt"),
+            channel=None,
+            conn=conn,
+        )
+
+    refreshed = get_opportunity(user_id=user_id, opportunity_id=wanted)
+    if refreshed is not None:
+        refreshed["outreachStatus"] = "follow_up_required"
+        refreshed["followUpAt"] = crm_state.get("followUpAt")
+        refreshed["followUpDueAt"] = crm_state.get("followUpAt")
+        return refreshed
+    return {
+        **found,
+        "outreachStatus": "follow_up_required",
+        "followUpAt": crm_state.get("followUpAt"),
+        "followUpDueAt": crm_state.get("followUpAt"),
+    }
 
 
 def saved_opportunities(*, user_id: int) -> dict[str, Any]:
@@ -2652,6 +3003,8 @@ def send_outreach(*, user_id: int, payload: dict[str, Any], actor_id: int | None
         ) from exc
 
     with transaction() as conn:
+        from app.repositories import crm_repository
+
         outreach = outreach_repository.create_outreach(
             user_id=user_id,
             opportunity_id=opportunity_id,
@@ -2682,6 +3035,29 @@ def send_outreach(*, user_id: int, payload: dict[str, Any], actor_id: int | None
             channel=channel,
             conn=conn,
         )
+        crm_repository.clear_follow_up(
+            user_id=user_id,
+            opportunity_id=opportunity_id,
+            updated_by=actor_pk,
+            conn=conn,
+        )
+
+    try:
+        from app.services import notification_service
+
+        assigned_raw = opportunity.get("assignedToId")
+        assigned_pk = int(assigned_raw) if assigned_raw and str(assigned_raw).isdigit() else None
+        notification_service.notify_outreach(
+            workspace_id=user_id,
+            actor_user_id=actor_pk,
+            actor_name=sender_name,
+            opportunity_id=opportunity_id,
+            opportunity_title=str(opportunity.get("title") or opportunity.get("companyName") or opportunity_id),
+            recipient_email=to_email,
+            assigned_to_id=assigned_pk,
+        )
+    except Exception:
+        pass
 
     updated = {
         **opportunity,
@@ -2690,6 +3066,8 @@ def send_outreach(*, user_id: int, payload: dict[str, Any], actor_id: int | None
         "lastContactedById": str(actor_pk),
         "lastContactedByName": sender_name,
         "lastContactChannel": channel,
+        "followUpAt": None,
+        "followUpDueAt": None,
     }
     return {"outreach": outreach, "opportunity": updated}
 

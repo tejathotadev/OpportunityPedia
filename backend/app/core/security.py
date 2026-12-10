@@ -21,13 +21,19 @@ def verify_password(plain: str, hashed: str) -> bool:
     return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
 
 
-@lru_cache(maxsize=1)
-def _fernet() -> Fernet:
-    """Derive a stable Fernet key from JWT_SECRET for reversible secrets (SMTP)."""
+@lru_cache(maxsize=2)
+def _fernet_for(secret: str) -> Fernet:
+    """Derive a stable Fernet key from the given secret."""
     import base64
 
-    digest = sha256((settings.JWT_SECRET or "change-me").encode("utf-8")).digest()
+    digest = sha256(secret.encode("utf-8")).digest()
     return Fernet(base64.urlsafe_b64encode(digest))
+
+
+def _fernet() -> Fernet:
+    """Primary Fernet cipher: uses SMTP_ENCRYPTION_KEY when set, else JWT_SECRET."""
+    secret = settings.SMTP_ENCRYPTION_KEY or settings.JWT_SECRET or "change-me"
+    return _fernet_for(secret)
 
 
 def encrypt_secret(plain: str) -> str:
@@ -38,6 +44,11 @@ def decrypt_secret(token: str) -> str:
     try:
         return _fernet().decrypt(token.encode("utf-8")).decode("utf-8")
     except (InvalidToken, ValueError) as exc:
+        if settings.SMTP_ENCRYPTION_KEY and settings.JWT_SECRET:
+            try:
+                return _fernet_for(settings.JWT_SECRET).decrypt(token.encode("utf-8")).decode("utf-8")
+            except (InvalidToken, ValueError):
+                pass
         raise ValueError("Could not decrypt stored secret") from exc
 
 

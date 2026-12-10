@@ -95,6 +95,7 @@ class Settings:
     DEMO_COMPANY: str = (os.getenv("DEMO_COMPANY") or "OpportunityPedia Demo").strip()
     JWT_SECRET: str = (os.getenv("JWT_SECRET") or "change-me").strip()
     JWT_EXPIRE_MINUTES: int = int(os.getenv("JWT_EXPIRE_MINUTES", "720") or "720")
+    SMTP_ENCRYPTION_KEY: str = (os.getenv("SMTP_ENCRYPTION_KEY") or "").strip()
     CORS_ORIGINS: str = os.getenv(
         "CORS_ORIGINS",
         "http://127.0.0.1:8000,http://localhost:8000,"

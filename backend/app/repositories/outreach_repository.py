@@ -237,6 +237,82 @@ def list_team_activity(*, user_id: int, limit: int = 20) -> list[dict[str, Any]]
     return [_map_activity(row) for row in rows]
 
 
+def count_sent_since(
+    *, user_id: int, days: int = 7, sender_email: str | None = None
+) -> tuple[int, int]:
+    """Return (workspace_sent_count, actor_sent_count) in the trailing window."""
+    window = max(1, int(days))
+    email_norm = (sender_email or "").strip().lower()
+    with connect_database() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT
+                    COUNT(*)::int AS total_sent,
+                    COUNT(*) FILTER (
+                        WHERE %s <> '' AND lower(sender_email) = %s
+                    )::int AS actor_sent
+                FROM {Tables.outreach_messages}
+                WHERE user_id = %s
+                  AND status = 'sent'
+                  AND COALESCE(sent_at, created_at) >= NOW() - (%s * INTERVAL '1 day')
+                """,
+                (email_norm, email_norm, user_id, window),
+            )
+            row = cur.fetchone() or {}
+    return int(row.get("total_sent") or 0), int(row.get("actor_sent") or 0)
+
+
+def count_sent_by_company(*, user_id: int) -> dict[str, int]:
+    """Return company/agency_id -> sent outreach count across workspace."""
+    with connect_database() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT
+                    CASE
+                        WHEN om.opportunity_id LIKE 'company:%%' THEN substring(om.opportunity_id from 9)
+                        ELSE COALESCE(NULLIF(j.board_token, ''), om.opportunity_id)
+                    END AS company_key,
+                    COUNT(*)::int AS cnt
+                FROM {Tables.outreach_messages} om
+                LEFT JOIN (
+                    SELECT DISTINCT ON (user_id, external_job_id)
+                           user_id, external_job_id, board_token
+                    FROM {Tables.radar_jobs}
+                    WHERE user_id = %s AND external_job_id IS NOT NULL
+                ) j
+                  ON j.user_id = om.user_id
+                 AND j.external_job_id = om.opportunity_id
+                WHERE om.user_id = %s
+                  AND om.status = 'sent'
+                GROUP BY 1
+                """,
+                (user_id, user_id),
+            )
+            rows = cur.fetchall() or []
+    return {str(r["company_key"]): int(r["cnt"] or 0) for r in rows if r.get("company_key")}
+
+
+def count_sent_today_by_sender(user_id: int) -> dict[str, int]:
+    """Return {lower(sender_email): sent_count} for UTC today within a workspace."""
+    with connect_database() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT LOWER(COALESCE(sender_email, '')) AS email, COUNT(*)::int AS cnt
+                FROM {Tables.outreach_messages}
+                WHERE user_id = %s
+                  AND status = 'sent'
+                  AND COALESCE(sent_at, created_at) >= DATE_TRUNC('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+                GROUP BY 1
+                """,
+                (user_id,),
+            )
+            rows = cur.fetchall() or []
+    return {str(r["email"]): int(r["cnt"] or 0) for r in rows if r.get("email")}
+
+
 def _map_outreach(row: dict[str, Any]) -> dict[str, Any]:
     filters = row.get("hiring_filters")
     if isinstance(filters, str):

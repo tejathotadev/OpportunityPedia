@@ -491,7 +491,7 @@ def mark_customer_removed(user_id: int) -> None:
                     UPDATE {Tables.users}
                     SET status = 'removed',
                         removed_at = NOW(),
-                        gov_api_key = NULL
+                        session_version = COALESCE(session_version, 1) + 1
                     WHERE role = 'customer'
                       AND workspace_id = %s
                       AND COALESCE(is_demo, FALSE) = FALSE
@@ -504,7 +504,7 @@ def mark_customer_removed(user_id: int) -> None:
                     UPDATE {Tables.users}
                     SET status = 'removed',
                         removed_at = NOW(),
-                        gov_api_key = NULL
+                        session_version = COALESCE(session_version, 1) + 1
                     WHERE id = %s AND role = 'customer' AND COALESCE(is_demo, FALSE) = FALSE
                     """,
                     (user_id,),
@@ -512,9 +512,11 @@ def mark_customer_removed(user_id: int) -> None:
 
 
 def restore_customer(user_id: int) -> None:
-    """Undo soft-remove before purge (keeps plan; returns to active if password set).
+    """Undo soft-remove before purge.
 
-    Restoring an owner also restores teammate seats removed with them.
+    Restores an owner to 'active' only if they had already been activated
+    (logged in or provisioned with a gov_api_key); otherwise restores to
+    'provisioning' so admin activation cannot be bypassed.
     """
     with connect_database() as conn:
         with conn.cursor() as cur:
@@ -538,7 +540,10 @@ def restore_customer(user_id: int) -> None:
                     SET status = CASE
                           WHEN password_hash IS NULL THEN 'pending_password'
                           WHEN COALESCE(seat_role, 'owner') = 'member' THEN 'active'
-                          ELSE 'active'
+                          WHEN last_login_at IS NOT NULL
+                            OR (gov_api_key IS NOT NULL AND length(trim(gov_api_key)) > 0)
+                            OR COALESCE(is_demo, FALSE) = TRUE THEN 'active'
+                          ELSE 'provisioning'
                         END,
                         removed_at = NULL
                     WHERE role = 'customer'
@@ -595,6 +600,8 @@ def _delete_user_related(cur, user_id: int) -> None:
         Tables.outreach_messages,
         Tables.opportunity_activities,
         Tables.opportunity_assignments,
+        Tables.opportunity_crm_states,
+        Tables.saved_views,
     ):
         try:
             cur.execute("SAVEPOINT purge_row")

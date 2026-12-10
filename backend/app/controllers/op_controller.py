@@ -137,8 +137,37 @@ def unassign_opportunity(
 
 
 def opportunity_write(opportunity_id: str, user_id: int = Depends(current_user_id)):
-    """Save / note / follow-up — pending their own tables."""
+    """Save bookmark — pending its own table."""
     _unavailable()
+
+
+def add_opportunity_note(
+    opportunity_id: str,
+    payload: dict[str, Any] = Body(...),
+    user_id: int = Depends(current_user_id),
+    actor_id: int = Depends(current_actor_id),
+):
+    return op_service.add_opportunity_note(
+        user_id=user_id,
+        actor_id=actor_id,
+        opportunity_id=opportunity_id,
+        note=str((payload or {}).get("note") or (payload or {}).get("notes") or ""),
+    )
+
+
+def mark_follow_up(
+    opportunity_id: str,
+    payload: dict[str, Any] | None = Body(default=None),
+    user_id: int = Depends(current_user_id),
+    actor_id: int = Depends(current_actor_id),
+):
+    body = payload or {}
+    return op_service.mark_follow_up(
+        user_id=user_id,
+        actor_id=actor_id,
+        opportunity_id=opportunity_id,
+        follow_up_at=body.get("followUpAt") or body.get("follow_up_at"),
+    )
 
 
 # ------------------------------------------------------------------ vendors
@@ -257,12 +286,18 @@ def list_saved_views(user_id: int = Depends(current_user_id)):
     return op_service.saved_views(user_id=user_id)
 
 
-def create_saved_view(user_id: int = Depends(current_user_id)):
-    _unavailable()
+def create_saved_view(
+    payload: dict[str, Any] = Body(...),
+    user_id: int = Depends(current_user_id),
+    actor_id: int = Depends(current_actor_id),
+):
+    return op_service.create_saved_view(
+        user_id=user_id, actor_id=actor_id, payload=payload
+    )
 
 
 def delete_saved_view(view_id: str, user_id: int = Depends(current_user_id)):
-    _unavailable()
+    return op_service.delete_saved_view(user_id=user_id, view_id=view_id)
 
 
 def send_outreach(
