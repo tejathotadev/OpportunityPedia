@@ -348,55 +348,102 @@ def count_runs_since(user_id: int, since: Any) -> int:
             )
 
 
-def list_jobs_for_user(user_id: int, *, limit: int = 500) -> list[dict[str, Any]]:
-    """Commercial rows capped at SQL level; SAM notices always included."""
+def list_jobs_for_user(user_id: int, *, limit: int | None = None) -> list[dict[str, Any]]:
+    """Fetch workspace jobs (all rows by default; optional limit for commercial rows)."""
     with connect_database() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                f"""
-                (
+            if limit is None:
+                cur.execute(
+                    f"""
                     SELECT id, user_id, run_id, provider, board_token, board_name,
                            external_job_id, title, location, department, url,
                            posted_at, updated_at, requisition_id, heat, signal_type,
                            naics, category, detail, created_at
                     FROM {Tables.radar_jobs}
-                    WHERE user_id = %s AND provider = 'sam_gov'
-                    ORDER BY board_name NULLS LAST, title NULLS LAST
+                    WHERE user_id = %s
+                    ORDER BY
+                      CASE WHEN provider = 'sam_gov' THEN 0 ELSE 1 END ASC,
+                      board_name NULLS LAST,
+                      title NULLS LAST
+                    """,
+                    (user_id,),
                 )
-                UNION ALL
-                (
-                    SELECT id, user_id, run_id, provider, board_token, board_name,
-                           external_job_id, title, location, department, url,
-                           posted_at, updated_at, requisition_id, heat, signal_type,
-                           naics, category, detail, created_at
-                    FROM {Tables.radar_jobs}
-                    WHERE user_id = %s AND provider <> 'sam_gov'
-                    ORDER BY board_name NULLS LAST, title NULLS LAST
+            else:
+                cur.execute(
+                    f"""
+                    (
+                        SELECT id, user_id, run_id, provider, board_token, board_name,
+                               external_job_id, title, location, department, url,
+                               posted_at, updated_at, requisition_id, heat, signal_type,
+                               naics, category, detail, created_at
+                        FROM {Tables.radar_jobs}
+                        WHERE user_id = %s AND provider = 'sam_gov'
+                        ORDER BY board_name NULLS LAST, title NULLS LAST
+                    )
+                    UNION ALL
+                    (
+                        SELECT id, user_id, run_id, provider, board_token, board_name,
+                               external_job_id, title, location, department, url,
+                               posted_at, updated_at, requisition_id, heat, signal_type,
+                               naics, category, detail, created_at
+                        FROM {Tables.radar_jobs}
+                        WHERE user_id = %s AND provider <> 'sam_gov'
+                        ORDER BY board_name NULLS LAST, title NULLS LAST
+                        LIMIT %s
+                    )
+                    """,
+                    (user_id, user_id, max(1, int(limit))),
+                )
+            return [dict(row) for row in cur.fetchall() or []]
+
+
+def list_vendors_for_user(user_id: int, *, limit: int | None = None) -> list[dict[str, Any]]:
+    with connect_database() as conn:
+        with conn.cursor() as cur:
+            if limit is None:
+                cur.execute(
+                    f"""
+                    SELECT id, user_id, run_id, provider, agency_name, agency_token,
+                           vendor_name, vendor_uei, cage_code, registration_status,
+                           award_notice_id, award_title, award_url, naics, posted_at,
+                           heat, signal_type, category, created_at
+                    FROM {Tables.radar_vendors}
+                    WHERE user_id = %s
+                    ORDER BY agency_name NULLS LAST, vendor_name NULLS LAST
+                    """,
+                    (user_id,),
+                )
+            else:
+                cur.execute(
+                    f"""
+                    SELECT id, user_id, run_id, provider, agency_name, agency_token,
+                           vendor_name, vendor_uei, cage_code, registration_status,
+                           award_notice_id, award_title, award_url, naics, posted_at,
+                           heat, signal_type, category, created_at
+                    FROM {Tables.radar_vendors}
+                    WHERE user_id = %s
+                    ORDER BY agency_name NULLS LAST, vendor_name NULLS LAST
                     LIMIT %s
+                    """,
+                    (user_id, max(1, int(limit))),
                 )
-                """,
-                (user_id, user_id, max(1, limit)),
-            )
             return [dict(row) for row in cur.fetchall() or []]
 
 
-def list_vendors_for_user(user_id: int, *, limit: int = 500) -> list[dict[str, Any]]:
-    with connect_database() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                f"""
-                SELECT id, user_id, run_id, provider, agency_name, agency_token,
-                       vendor_name, vendor_uei, cage_code, registration_status,
-                       award_notice_id, award_title, award_url, naics, posted_at,
-                       heat, signal_type, category, created_at
-                FROM {Tables.radar_vendors}
-                WHERE user_id = %s
-                ORDER BY agency_name NULLS LAST, vendor_name NULLS LAST
-                LIMIT %s
-                """,
-                (user_id, max(1, limit)),
-            )
-            return [dict(row) for row in cur.fetchall() or []]
+_IN_CITY_WORDS_REGEX = (
+    r"\y(india|ahmedabad|bengaluru|bangalore|chandigarh|chennai|coimbatore|"
+    r"delhi|gurgaon|gurugram|hyderabad|indore|jaipur|kochi|kolkata|mumbai|"
+    r"mysore|mysuru|nagpur|noida|pune|surat|thiruvananthapuram|trivandrum|"
+    r"vadodara|visakhapatnam)\y"
+)
+
+_US_STATE_TRAILING_REGEX = (
+    r"\y(al|ak|az|ar|ca|co|ct|dc|de|fl|ga|hi|ia|id|il|in|ks|ky|la|ma|md|"
+    r"me|mi|mn|mo|ms|mt|nc|nd|ne|nh|nj|nm|nv|ny|oh|ok|or|pa|pr|ri|sc|sd|"
+    r"tn|tx|ut|va|vt|wa|wi|wv|wy)[^a-z]*$"
+)
+
+_ISO_DATE_PREFIX_REGEX = r"^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
 
 
 def query_jobs_page(
@@ -419,152 +466,204 @@ def query_jobs_page(
     offset: int = 0,
 ) -> tuple[list[dict[str, Any]], int]:
     """Filter / sort / page radar_jobs in SQL. Returns (rows, total_matching)."""
-    where: list[str] = ["user_id = %s"]
+    where: list[str] = ["j.user_id = %s"]
     args: list[Any] = [user_id]
 
     if providers:
-        where.append("lower(provider) = ANY(%s)")
+        where.append("lower(j.provider) = ANY(%s)")
         args.append([p.lower() for p in providers])
 
     if heats:
         upper = [h.upper() for h in heats]
-        if "HOT" in upper and "VERY_HOT" not in upper:
-            # "hot" in the product means everything that is not very_hot.
-            where.append("upper(COALESCE(heat, 'HOT')) <> 'VERY_HOT'")
-        elif "VERY_HOT" in upper and "HOT" not in upper:
-            where.append("upper(COALESCE(heat, 'HOT')) = 'VERY_HOT'")
-        else:
-            where.append("upper(COALESCE(heat, 'HOT')) = ANY(%s)")
-            args.append(upper)
+        where.append("upper(COALESCE(j.heat, 'HOT')) = ANY(%s)")
+        args.append(upper)
 
     if signal_types:
-        where.append("upper(COALESCE(signal_type, '')) = ANY(%s)")
+        where.append("upper(COALESCE(j.signal_type, '')) = ANY(%s)")
         args.append([s.upper() for s in signal_types])
 
     if board_token:
-        where.append("board_token = %s")
+        where.append("j.board_token = %s")
         args.append(board_token)
 
     if search and search.strip():
         needle = f"%{search.strip()}%"
         where.append(
-            "(title ILIKE %s OR board_name ILIKE %s OR COALESCE(location, '') ILIKE %s "
-            "OR COALESCE(category, '') ILIKE %s)"
+            "(j.title ILIKE %s OR j.board_name ILIKE %s OR COALESCE(j.location, '') ILIKE %s "
+            "OR COALESCE(j.category, '') ILIKE %s)"
         )
         args.extend([needle, needle, needle, needle])
 
     if title_match and title_match.strip():
-        where.append("title ILIKE %s")
+        where.append("j.title ILIKE %s")
         args.append(f"%{title_match.strip()}%")
 
     if locations:
-        where.append("location = ANY(%s)")
+        where.append("j.location = ANY(%s)")
         args.append(locations)
 
     if categories:
-        parts = ["COALESCE(category, '') = ANY(%s)"]
+        parts = ["COALESCE(j.category, '') = ANY(%s)"]
         args.append(list(categories))
         if "Hiring" in categories:
-            parts.append("upper(COALESCE(signal_type, '')) = 'JOB_OPENING'")
+            parts.append("upper(COALESCE(j.signal_type, '')) = 'JOB_OPENING'")
         if "Employment Services" in categories:
             parts.append(
-                "(upper(COALESCE(signal_type, '')) <> 'JOB_OPENING' "
-                "AND COALESCE(NULLIF(category, ''), '') = '')"
+                "(upper(COALESCE(j.signal_type, '')) <> 'JOB_OPENING' "
+                "AND COALESCE(NULLIF(j.category, ''), '') = '')"
             )
         where.append("(" + " OR ".join(parts) + ")")
 
     if countries:
+        us_clause = (
+            "(lower(j.provider) = 'sam_gov' "
+            "OR COALESCE(j.location, '') ILIKE '%%united states%%' "
+            "OR COALESCE(j.location, '') ILIKE '%%u.s.%%' "
+            "OR COALESCE(j.location, '') ~* '\\y(usa|us|america)\\y' "
+            "OR (COALESCE(j.location, '') !~* %s AND COALESCE(j.location, '') ~* %s))"
+        )
+        in_clause = (
+            "(lower(j.provider) <> 'sam_gov' "
+            "AND COALESCE(j.location, '') !~* '(united states|u\\.s\\.)' "
+            "AND COALESCE(j.location, '') ~* %s)"
+        )
+        other_clause = f"(NOT {us_clause} AND NOT {in_clause})"
+
         country_clauses: list[str] = []
         for code in countries:
             c = str(code).upper()
             if c == "US":
-                country_clauses.append(
-                    "(lower(provider) = 'sam_gov' OR location ILIKE '%united states%' "
-                    "OR location ILIKE '%u.s.%' OR location ~* '\\y(usa|us)\\y')"
-                )
+                country_clauses.append(us_clause)
+                args.extend([_IN_CITY_WORDS_REGEX, _US_STATE_TRAILING_REGEX])
             elif c == "IN":
-                country_clauses.append(
-                    "(location ILIKE '%india%' OR location ILIKE '%bengaluru%' "
-                    "OR location ILIKE '%bangalore%' OR location ILIKE '%hyderabad%' "
-                    "OR location ILIKE '%mumbai%' OR location ILIKE '%delhi%' "
-                    "OR location ILIKE '%chennai%' OR location ILIKE '%pune%')"
-                )
+                country_clauses.append(in_clause)
+                args.append(_IN_CITY_WORDS_REGEX)
             elif c == "OTHER":
-                country_clauses.append(
-                    "(lower(provider) <> 'sam_gov' AND COALESCE(location, '') <> '' "
-                    "AND location NOT ILIKE '%united states%' AND location NOT ILIKE '%u.s.%' "
-                    "AND location NOT ILIKE '%india%')"
+                country_clauses.append(other_clause)
+                args.extend(
+                    [_IN_CITY_WORDS_REGEX, _US_STATE_TRAILING_REGEX, _IN_CITY_WORDS_REGEX]
                 )
         if country_clauses:
             where.append("(" + " OR ".join(country_clauses) + ")")
 
-    # Best-effort ISO date windows (posted_at / updated_at are text).
+    # Strict ISO date prefix avoids cast errors on malformed text strings.
     if detected_within_days and detected_within_days > 0:
         where.append(
             """
             (
               (
-                posted_at ~ '^[0-9]{4}-'
-                AND posted_at::timestamptz >= (NOW() - (%s * INTERVAL '1 day'))
+                j.posted_at ~ %s
+                AND j.posted_at::timestamptz >= (NOW() - (%s * INTERVAL '1 day'))
               )
               OR (
-                (posted_at IS NULL OR posted_at = '' OR posted_at !~ '^[0-9]{4}-')
-                AND created_at >= (NOW() - (%s * INTERVAL '1 day'))
+                (j.posted_at IS NULL OR j.posted_at = '' OR j.posted_at !~ %s)
+                AND j.created_at >= (NOW() - (%s * INTERVAL '1 day'))
               )
             )
             """
         )
-        args.extend([detected_within_days, detected_within_days])
+        args.extend(
+            [
+                _ISO_DATE_PREFIX_REGEX,
+                detected_within_days,
+                _ISO_DATE_PREFIX_REGEX,
+                detected_within_days,
+            ]
+        )
 
     if deadline_within_days and deadline_within_days > 0:
         where.append(
             """
-            updated_at ~ '^[0-9]{4}-'
-            AND updated_at::timestamptz::date >= CURRENT_DATE
-            AND updated_at::timestamptz::date
+            j.updated_at ~ %s
+            AND j.updated_at::timestamptz::date >= CURRENT_DATE
+            AND j.updated_at::timestamptz::date
                 <= CURRENT_DATE + (%s * INTERVAL '1 day')
-            AND upper(COALESCE(signal_type, '')) <> 'JOB_OPENING'
+            AND upper(COALESCE(j.signal_type, '')) <> 'JOB_OPENING'
             """
         )
-        args.append(deadline_within_days)
+        args.extend([_ISO_DATE_PREFIX_REGEX, deadline_within_days])
 
     where_sql = " AND ".join(where)
 
     sort_map = {
-        "title": "title",
-        "companyName": "board_name",
-        "location": "location",
-        "detectedAt": "posted_at",
-        "deadline": "updated_at",
-        "type": "signal_type",
-        "temperature": "heat",
+        "title": "j.title",
+        "companyName": "j.board_name",
+        "location": "j.location",
+        "detectedAt": "j.posted_at",
+        "deadline": "j.updated_at",
+        "type": "j.signal_type",
+        "temperature": "j.heat",
     }
+    crm_sort_keys = {"assignedToName", "outreachStatus", "lastContactedAt"}
+    needs_crm_joins = sort_by in crm_sort_keys
+    join_sql = ""
+    if needs_crm_joins:
+        join_sql = f"""
+        LEFT JOIN {Tables.opportunity_assignments} oa_opp
+          ON oa_opp.user_id = j.user_id
+         AND oa_opp.opportunity_id = COALESCE(NULLIF(j.external_job_id, ''), j.id::text)
+        LEFT JOIN {Tables.opportunity_assignments} oa_co
+          ON oa_co.user_id = j.user_id
+         AND j.board_token IS NOT NULL
+         AND oa_co.opportunity_id IN ('company:' || j.board_token, j.board_token)
+        LEFT JOIN LATERAL (
+            SELECT om.sent_at
+            FROM {Tables.outreach_messages} om
+            WHERE om.user_id = j.user_id
+              AND om.status = 'sent'
+              AND (
+                om.opportunity_id = COALESCE(NULLIF(j.external_job_id, ''), j.id::text)
+                OR (
+                  j.board_token IS NOT NULL
+                  AND om.opportunity_id IN ('company:' || j.board_token, j.board_token)
+                )
+              )
+            ORDER BY om.sent_at DESC
+            LIMIT 1
+        ) om_latest ON TRUE
+        """
+
     direction = "DESC" if str(sort_dir).lower() == "desc" else "ASC"
-    if sort_by in sort_map:
-        if sort_by == "temperature":
-            order_sql = (
-                f"CASE WHEN upper(COALESCE(heat, 'HOT')) = 'VERY_HOT' THEN 0 ELSE 1 END {direction}, "
-                f"posted_at DESC NULLS LAST"
-            )
-        else:
-            col = sort_map[sort_by]
-            order_sql = f"{col} {direction} NULLS LAST"
+    if sort_by == "temperature":
+        order_sql = (
+            f"CASE WHEN upper(COALESCE(j.heat, 'HOT')) = 'VERY_HOT' THEN 0 ELSE 1 END {direction}, "
+            f"j.posted_at DESC NULLS LAST"
+        )
+    elif sort_by == "assignedToName":
+        order_sql = (
+            f"lower(COALESCE(oa_opp.assigned_to_name, oa_co.assigned_to_name)) {direction} NULLS LAST, "
+            f"j.posted_at DESC NULLS LAST"
+        )
+    elif sort_by == "lastContactedAt":
+        order_sql = (
+            f"om_latest.sent_at {direction} NULLS LAST, "
+            f"j.posted_at DESC NULLS LAST"
+        )
+    elif sort_by == "outreachStatus":
+        order_sql = (
+            f"(CASE WHEN om_latest.sent_at IS NOT NULL THEN 'contacted' ELSE 'not_contacted' END) {direction}, "
+            f"j.posted_at DESC NULLS LAST"
+        )
+    elif sort_by in sort_map:
+        col = sort_map[sort_by]
+        order_sql = f"{col} {direction} NULLS LAST"
     else:
         order_sql = (
-            "CASE WHEN upper(COALESCE(heat, 'HOT')) = 'VERY_HOT' THEN 0 ELSE 1 END ASC, "
-            "posted_at DESC NULLS LAST, id DESC"
+            "CASE WHEN upper(COALESCE(j.heat, 'HOT')) = 'VERY_HOT' THEN 0 ELSE 1 END ASC, "
+            "j.posted_at DESC NULLS LAST, j.id DESC"
         )
 
     limit = max(1, min(int(limit), 500))
     offset = max(0, int(offset))
 
     sql = f"""
-        SELECT id, user_id, run_id, provider, board_token, board_name,
-               external_job_id, title, location, department, url,
-               posted_at, updated_at, requisition_id, heat, signal_type,
-               naics, category, detail, created_at,
+        SELECT j.id, j.user_id, j.run_id, j.provider, j.board_token, j.board_name,
+               j.external_job_id, j.title, j.location, j.department, j.url,
+               j.posted_at, j.updated_at, j.requisition_id, j.heat, j.signal_type,
+               j.naics, j.category, j.detail, j.created_at,
                COUNT(*) OVER() AS _total
-        FROM {Tables.radar_jobs}
+        FROM {Tables.radar_jobs} j
+        {join_sql}
         WHERE {where_sql}
         ORDER BY {order_sql}
         LIMIT %s OFFSET %s
@@ -575,29 +674,104 @@ def query_jobs_page(
                 cur.execute(sql, [*args, limit, offset])
                 rows = [dict(r) for r in cur.fetchall() or []]
     except Exception:
-        # Dirty posted_at/updated_at text can break casts — retry without date filters.
-        if detected_within_days or deadline_within_days:
-            return query_jobs_page(
-                user_id=user_id,
-                providers=providers,
-                heats=heats,
-                signal_types=signal_types,
-                board_token=board_token,
-                search=search,
-                title_match=title_match,
-                locations=locations,
-                categories=categories,
-                countries=countries,
-                detected_within_days=None,
-                deadline_within_days=None,
-                sort_by=sort_by,
-                sort_dir=sort_dir,
-                limit=limit,
-                offset=offset,
-            )
+        logger.exception(
+            "query_jobs_page failed user_id=%s detected_within_days=%s deadline_within_days=%s",
+            user_id,
+            detected_within_days,
+            deadline_within_days,
+        )
         raise
 
     total = int(rows[0]["_total"]) if rows else 0
     for row in rows:
         row.pop("_total", None)
     return rows, total
+
+
+def get_job_for_user(user_id: int, external_or_id: str) -> dict[str, Any] | None:
+    """Fast single-row lookup by external_job_id (preferred) or numeric id."""
+    wanted = str(external_or_id or "").strip()
+    if not wanted:
+        return None
+    with connect_database() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT id, user_id, run_id, provider, board_token, board_name,
+                       external_job_id, title, location, department, url,
+                       posted_at, updated_at, requisition_id, heat, signal_type,
+                       naics, category, detail, created_at
+                FROM {Tables.radar_jobs}
+                WHERE user_id = %s
+                  AND (external_job_id = %s OR id::text = %s)
+                ORDER BY CASE WHEN external_job_id = %s THEN 0 ELSE 1 END ASC
+                LIMIT 1
+                """,
+                (user_id, wanted, wanted, wanted),
+            )
+            row = cur.fetchone()
+    return dict(row) if row else None
+
+
+def list_jobs_for_company(user_id: int, board_token: str) -> list[dict[str, Any]]:
+    """Fetch all jobs for a single board_token without scanning the entire workspace."""
+    token = str(board_token or "").strip()
+    if not token:
+        return []
+    with connect_database() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT id, user_id, run_id, provider, board_token, board_name,
+                       external_job_id, title, location, department, url,
+                       posted_at, updated_at, requisition_id, heat, signal_type,
+                       naics, category, detail, created_at
+                FROM {Tables.radar_jobs}
+                WHERE user_id = %s AND board_token = %s
+                ORDER BY posted_at DESC NULLS LAST, id DESC
+                """,
+                (user_id, token),
+            )
+            return [dict(r) for r in cur.fetchall() or []]
+
+
+def list_agency_rollup_rows(
+    user_id: int, providers: list[str]
+) -> list[dict[str, Any]]:
+    """SQL rollup per board_token/agency for Vendors list and Dashboard totals."""
+    if not providers:
+        return []
+    with connect_database() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT
+                    COALESCE(NULLIF(board_token, ''), 'unknown-agency') AS company_id,
+                    MAX(COALESCE(NULLIF(board_name, ''), 'Unknown agency')) AS company_name,
+                    MODE() WITHIN GROUP (
+                        ORDER BY COALESCE(
+                            NULLIF(category, ''),
+                            CASE
+                                WHEN upper(COALESCE(signal_type, '')) = 'JOB_OPENING' THEN 'Hiring'
+                                ELSE 'Employment Services'
+                            END
+                        )
+                    ) AS industry,
+                    MODE() WITHIN GROUP (
+                        ORDER BY COALESCE(NULLIF(location, ''), 'United States')
+                    ) AS location,
+                    BOOL_OR(upper(COALESCE(signal_type, '')) = 'JOB_OPENING') AS is_hiring,
+                    COUNT(*)::int AS active_opportunities,
+                    COUNT(*) FILTER (WHERE upper(COALESCE(heat, 'HOT')) = 'VERY_HOT')::int AS very_hot,
+                    COUNT(*) FILTER (WHERE upper(COALESCE(heat, 'HOT')) <> 'VERY_HOT')::int AS hot,
+                    MAX(COALESCE(NULLIF(posted_at, ''), created_at::text)) AS last_activity_at
+                FROM {Tables.radar_jobs}
+                WHERE user_id = %s
+                  AND lower(provider) = ANY(%s)
+                  AND upper(COALESCE(heat, 'HOT')) IN ('VERY_HOT', 'HOT')
+                GROUP BY COALESCE(NULLIF(board_token, ''), 'unknown-agency')
+                ORDER BY active_opportunities DESC, lower(MAX(COALESCE(NULLIF(board_name, ''), 'Unknown agency'))) ASC
+                """,
+                (user_id, [p.lower() for p in providers]),
+            )
+            return [dict(r) for r in cur.fetchall() or []]

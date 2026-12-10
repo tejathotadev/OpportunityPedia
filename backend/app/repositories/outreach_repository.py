@@ -33,6 +33,7 @@ def create_outreach(
     error_detail: str | None = None,
     matched_count: int | None = None,
     hiring_filters: dict[str, Any] | None = None,
+    conn=None,
 ) -> dict[str, Any]:
     from psycopg.types.json import Json
 
@@ -50,44 +51,65 @@ def create_outreach(
         status,
         error_detail,
     )
-    with connect_database() as conn:
+
+    def _run(cur) -> dict[str, Any]:
+        try:
+            cur.execute("SAVEPOINT outreach_insert")
+            cur.execute(
+                f"""
+                INSERT INTO {Tables.outreach_messages}
+                    (user_id, opportunity_id, opportunity_title, company_name,
+                     sender_email, sender_name, recipient_email, subject, body,
+                     channel, status, error_detail, matched_count, hiring_filters)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id, user_id, opportunity_id, opportunity_title, company_name,
+                          sender_email, sender_name, recipient_email, subject, body,
+                          channel, status, error_detail, matched_count, hiring_filters,
+                          sent_at, created_at
+                """,
+                (
+                    *values,
+                    matched_count,
+                    Json(hiring_filters) if hiring_filters is not None else None,
+                ),
+            )
+            cur.execute("RELEASE SAVEPOINT outreach_insert")
+        except Exception:
+            cur.execute("ROLLBACK TO SAVEPOINT outreach_insert")
+            cur.execute(
+                f"""
+                INSERT INTO {Tables.outreach_messages}
+                    (user_id, opportunity_id, opportunity_title, company_name,
+                     sender_email, sender_name, recipient_email, subject, body,
+                     channel, status, error_detail)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id, user_id, opportunity_id, opportunity_title, company_name,
+                          sender_email, sender_name, recipient_email, subject, body,
+                          channel, status, error_detail, sent_at, created_at
+                """,
+                values,
+            )
+        row = cur.fetchone()
+        return _map_outreach(row)
+
+    if conn is not None:
         with conn.cursor() as cur:
+            return _run(cur)
+    with connect_database() as owned:
+        owned.autocommit = False
+        try:
+            with owned.cursor() as cur:
+                result = _run(cur)
+            owned.commit()
+            return result
+        except Exception:
+            owned.rollback()
+            raise
+        finally:
             try:
-                cur.execute(
-                    f"""
-                    INSERT INTO {Tables.outreach_messages}
-                        (user_id, opportunity_id, opportunity_title, company_name,
-                         sender_email, sender_name, recipient_email, subject, body,
-                         channel, status, error_detail, matched_count, hiring_filters)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    RETURNING id, user_id, opportunity_id, opportunity_title, company_name,
-                              sender_email, sender_name, recipient_email, subject, body,
-                              channel, status, error_detail, matched_count, hiring_filters,
-                              sent_at, created_at
-                    """,
-                    (
-                        *values,
-                        matched_count,
-                        Json(hiring_filters) if hiring_filters is not None else None,
-                    ),
-                )
+                owned.autocommit = True
             except Exception:
-                conn.rollback()
-                cur.execute(
-                    f"""
-                    INSERT INTO {Tables.outreach_messages}
-                        (user_id, opportunity_id, opportunity_title, company_name,
-                         sender_email, sender_name, recipient_email, subject, body,
-                         channel, status, error_detail)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    RETURNING id, user_id, opportunity_id, opportunity_title, company_name,
-                              sender_email, sender_name, recipient_email, subject, body,
-                              channel, status, error_detail, sent_at, created_at
-                    """,
-                    values,
-                )
-            row = cur.fetchone()
-    return _map_outreach(row)
+                pass
 
 
 def list_outreach_for_opportunity(

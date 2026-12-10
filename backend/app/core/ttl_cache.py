@@ -33,6 +33,7 @@ class _Entry:
     body: bytes
     media_type: str
     headers: list[tuple[str, str]]
+    scope: str = "anon"
 
 
 class TtlResponseCache:
@@ -61,6 +62,7 @@ class TtlResponseCache:
         body: bytes,
         media_type: str,
         headers: list[tuple[str, str]],
+        scope: str = "anon",
     ) -> None:
         if status_code != 200 or not body:
             return
@@ -82,6 +84,7 @@ class TtlResponseCache:
                 body=body,
                 media_type=media_type,
                 headers=headers,
+                scope=scope,
             )
 
     def clear(self) -> None:
@@ -89,9 +92,19 @@ class TtlResponseCache:
             self._store.clear()
 
     def invalidate_user(self, auth_digest: str) -> None:
-        prefix = f"{auth_digest}:"
+        token = f":{auth_digest}:"
         with self._lock:
-            stale = [k for k in self._store if k.startswith(prefix)]
+            stale = [
+                k
+                for k, v in self._store.items()
+                if k.startswith(f"{auth_digest}:") or token in k or v.scope == auth_digest
+            ]
+            for k in stale:
+                self._store.pop(k, None)
+
+    def invalidate_scope(self, scope: str) -> None:
+        with self._lock:
+            stale = [k for k, v in self._store.items() if v.scope == scope]
             for k in stale:
                 self._store.pop(k, None)
 
@@ -101,16 +114,62 @@ class TtlResponseCache:
 
 
 _cache = TtlResponseCache()
+_SCOPE_LOCK = threading.Lock()
+_AUTH_SCOPES: dict[str, tuple[float, str]] = {}
 
 
 def cache_stats() -> dict[str, Any]:
     return _cache.stats()
 
 
-def invalidate_response_cache(auth_digest: str | None = None) -> None:
+def _resolve_scope(request: Request) -> tuple[str, str]:
+    """Return (auth_digest, workspace_scope) for cache keying and invalidation."""
+    auth = request.headers.get("authorization") or ""
+    if not auth:
+        from app.core.config import settings
+
+        if settings.OP_PUBLIC_USER_ID:
+            return "anon", f"ws:{int(settings.OP_PUBLIC_USER_ID)}"
+        return "anon", "anon"
+
+    auth_digest = hashlib.sha256(auth.encode("utf-8")).hexdigest()[:24]
+    now = time.monotonic()
+    with _SCOPE_LOCK:
+        cached = _AUTH_SCOPES.get(auth_digest)
+        if cached and cached[0] > now:
+            return auth_digest, cached[1]
+
+    scope = auth_digest
+    if auth.lower().startswith("bearer "):
+        token = auth.split(" ", 1)[1].strip()
+        try:
+            from app.core.security import decode_access_token
+            from app.repositories import user_repository
+
+            payload = decode_access_token(token)
+            uid = int(payload.get("sub") or 0)
+            if uid > 0:
+                user = user_repository.find_by_id(uid)
+                ws_id = user_repository.resolve_workspace_id(user) or uid
+                scope = f"ws:{int(ws_id)}"
+        except Exception:
+            scope = auth_digest
+
+    with _SCOPE_LOCK:
+        if len(_AUTH_SCOPES) >= 2048:
+            _AUTH_SCOPES.clear()
+        _AUTH_SCOPES[auth_digest] = (now + 60.0, scope)
+    return auth_digest, scope
+
+
+def invalidate_response_cache(
+    auth_digest: str | None = None, *, scope: str | None = None
+) -> None:
+    if scope:
+        _cache.invalidate_scope(scope)
     if auth_digest:
         _cache.invalidate_user(auth_digest)
-    else:
+    if not scope and not auth_digest:
         _cache.clear()
 
 
@@ -122,10 +181,9 @@ def _is_cacheable(method: str, path: str) -> bool:
     return any(path.startswith(prefix) for prefix in _CACHEABLE_PREFIXES)
 
 
-def _cache_key(request: Request) -> str:
-    auth = request.headers.get("authorization") or ""
-    auth_digest = hashlib.sha256(auth.encode("utf-8")).hexdigest()[:24] if auth else "anon"
-    return f"{auth_digest}:{request.url.path}?{request.url.query}"
+def _cache_key(request: Request, auth_digest: str) -> str:
+    origin = (request.headers.get("origin") or "").strip().lower() or "no-origin"
+    return f"{origin}:{auth_digest}:{request.url.path}?{request.url.query}"
 
 
 class ResponseCacheMiddleware:
@@ -146,18 +204,17 @@ class ResponseCacheMiddleware:
             return
 
         request = Request(scope, receive=receive)
+        auth_digest, ws_scope = _resolve_scope(request)
         if not _is_cacheable(request.method, request.url.path):
-            # Mutations should drop stale dashboard payloads immediately.
+            # Mutations should drop stale workspace payloads immediately.
             if request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"} and request.url.path.startswith(
                 "/api/"
             ):
-                auth = request.headers.get("authorization") or ""
-                auth_digest = hashlib.sha256(auth.encode("utf-8")).hexdigest()[:24] if auth else None
-                invalidate_response_cache(auth_digest)
+                invalidate_response_cache(auth_digest, scope=ws_scope)
             await self.app(scope, receive, send)
             return
 
-        key = _cache_key(request)
+        key = _cache_key(request, auth_digest)
         hit = _cache.get(key)
         if hit is not None:
             response = Response(
@@ -165,7 +222,12 @@ class ResponseCacheMiddleware:
                 status_code=hit.status_code,
                 media_type=hit.media_type,
                 headers={
-                    **{k: v for k, v in hit.headers if k.lower() not in {"content-length", "content-type"}},
+                    **{
+                        k: v
+                        for k, v in hit.headers
+                        if k.lower() not in {"content-length", "content-type"}
+                        and not k.lower().startswith("access-control-")
+                    },
                     "X-Cache": "HIT",
                 },
             )
@@ -200,7 +262,12 @@ class ResponseCacheMiddleware:
                         status_code=status_code,
                         body=b"".join(body_chunks),
                         media_type=media,
-                        headers=response_headers,
+                        headers=[
+                            (k, v)
+                            for k, v in response_headers
+                            if not k.lower().startswith("access-control-")
+                        ],
+                        scope=ws_scope,
                     )
                 await send(message)
             else:

@@ -26,15 +26,19 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="Radar", version="0.1.0", lifespan=lifespan)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origin_list,
-    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-# Last added runs first on the request: log → rate-limit → short TTL cache → CORS → handler.
+
+@app.middleware("http")
+async def attach_request_cache(request: Request, call_next):
+    """Give each HTTP request its own memoization bag for OP rebuilds."""
+    token = begin_request_cache()
+    try:
+        return await call_next(request)
+    finally:
+        end_request_cache(token)
+
+
+# Last added runs first on the request:
+# RequestLogging -> CORS -> RateLimit -> ResponseCache -> attach_request_cache -> handler.
 app.add_middleware(
     ResponseCacheMiddleware,
     enabled=settings.RESPONSE_CACHE_ENABLED,
@@ -51,19 +55,17 @@ app.add_middleware(
     api_window=60.0,
 )
 app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origin_list,
+    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.add_middleware(
     RequestLoggingMiddleware,
     enabled=settings.REQUEST_LOG_ENABLED,
 )
-
-
-@app.middleware("http")
-async def attach_request_cache(request: Request, call_next):
-    """Give each HTTP request its own memoization bag for OP rebuilds."""
-    token = begin_request_cache()
-    try:
-        return await call_next(request)
-    finally:
-        end_request_cache(token)
 
 
 app.include_router(api_router)

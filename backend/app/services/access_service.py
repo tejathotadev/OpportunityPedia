@@ -143,43 +143,25 @@ def signup_free_plan(
     existing = user_repository.find_by_email(email_norm)
     if existing and existing.get("role") == ROLE_PLATFORM_ADMIN:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This email is reserved")
-    if existing and existing.get("role") == "customer":
-        status_value = str(existing.get("status") or "")
+    if existing:
+        status_value = str(existing.get("status") or "").strip().lower()
         if status_value == STATUS_REMOVED:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="This email is reserved until the removed trial is purged.",
+                detail="This email belongs to a removed account. Contact support.",
             )
-        if status_value in {STATUS_ACTIVE, "paid"}:
+        if status_value in {STATUS_PENDING_PASSWORD, "pending", STATUS_PROVISIONING}:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="An account with this email already exists. Sign in instead.",
+                detail=(
+                    "An account with this email already exists. "
+                    "Use your setup link or resend setup to continue."
+                ),
             )
-        # Allow re-sending setup if they never finished.
-        user_repository.update_customer_profile(
-            user_id=int(existing["id"]),
-            name=name_clean,
-            phone=phone_clean,
-            company=company_clean,
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email already exists. Sign in instead.",
         )
-        user_repository.set_customer_plan(int(existing["id"]), PLAN_FREE)
-        if status_value != STATUS_PROVISIONING:
-            user_repository.set_customer_status(int(existing["id"]), STATUS_PENDING_PASSWORD)
-        invite = account_service.issue_password_setup(int(existing["id"]), reason="free")
-        user = user_repository.find_by_id(int(existing["id"]))
-        assert user is not None
-        return {
-            "ok": True,
-            "email": user["email"],
-            "status": user["status"],
-            "plan": PLAN_FREE,
-            "email_sent": bool(invite.get("email_sent")),
-            "message": (
-                "Check your email for a link to create your password."
-                if invite.get("email_sent")
-                else "Account saved, but we could not send the email. Contact support."
-            ),
-        }
 
     user_id = user_repository.insert_invited_customer(
         name=name_clean,
@@ -273,11 +255,21 @@ def create_access_request(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="This email is reserved",
         )
-    if existing and existing.get("role") == "customer":
+    if existing:
+        status_value = str(existing.get("status") or "").strip().lower()
+        plan_value = str(existing.get("plan") or PLAN_FREE).strip().lower()
+        if status_value == STATUS_REMOVED:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This email belongs to a removed account. Contact support.",
+            )
+        if status_value in {STATUS_ACTIVE, "paid"} or plan_value == PLAN_PAID:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with this email already exists. Sign in instead.",
+            )
+        # Preserve existing unpaid/pending customer's profile and plan pre-payment.
         user_id = int(existing["id"])
-        user_repository.update_customer_profile(
-            user_id=user_id, name=name.strip(), phone=phone.strip(), company=company.strip()
-        )
     else:
         user_id = user_repository.insert_customer(
             name=name.strip(),
@@ -285,7 +277,6 @@ def create_access_request(
             phone=phone.strip(),
             company=company.strip() or None,
         )
-    user_repository.set_customer_plan(user_id, PLAN_PAID)
     payment = payment_repository.find_pending_for_user(user_id)
     if payment is None:
         payment_id = payment_repository.insert_pending(
@@ -305,7 +296,7 @@ def create_access_request(
             "phone": user["phone"],
             "company": user["company"],
             "status": user["status"],
-            "plan": user.get("plan") or PLAN_PAID,
+            "plan": user.get("plan") or PLAN_FREE,
         },
         "payment": {
             "id": payment_id,

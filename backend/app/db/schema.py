@@ -28,3 +28,4 @@ class Tables:
     curated_opportunities = "curated_opportunities"
     curated_opportunity_visibility = "curated_opportunity_visibility"
     workspace_smtp_settings = "workspace_smtp_settings"
+    companies = "companies"
