@@ -50,7 +50,7 @@ from app.controllers.auth_controller import (
     update_customer_profile,
 )
 from app.controllers.contact_controller import submit_contact
-from app.controllers import op_controller
+from app.controllers import op_controller, sdr_controller
 from app.controllers.radar_controller import latest_results
 from app.controllers.razorpay_controller import create_order, verify_payment
 
@@ -167,3 +167,18 @@ api_router.add_api_route(
     Routes.OP_OUTREACH_AI_DRAFT, generate_outreach_ai_draft, methods=["POST"]
 )
 api_router.add_api_route(Routes.RADAR_RUN, op_controller.trigger_radar_run, methods=["POST"])
+
+# Admin-only AI SDR Customer Acquisition Engine (Phase 1).
+api_router.add_api_route(Routes.ADMIN_SDR_OVERVIEW, sdr_controller.get_overview, methods=["GET"])
+api_router.add_api_route(Routes.ADMIN_SDR_COMPANIES, sdr_controller.list_companies, methods=["GET"])
+api_router.add_api_route(Routes.ADMIN_SDR_COMPANY, sdr_controller.get_company, methods=["GET"])
+api_router.add_api_route(Routes.ADMIN_SDR_DISCOVER_IMPORT, sdr_controller.discover_import, methods=["POST"])
+api_router.add_api_route(Routes.ADMIN_SDR_DISCOVER_SEED, sdr_controller.discover_seed, methods=["POST"])
+api_router.add_api_route(Routes.ADMIN_SDR_RESEARCH_RUN, sdr_controller.run_research, methods=["POST"])
+api_router.add_api_route(Routes.ADMIN_SDR_DRAFTS_GENERATE, sdr_controller.generate_drafts, methods=["POST"])
+api_router.add_api_route(Routes.ADMIN_SDR_QUEUE, sdr_controller.list_queue, methods=["GET"])
+api_router.add_api_route(Routes.ADMIN_SDR_QUEUE_SEND_APPROVED, sdr_controller.send_approved, methods=["POST"])
+api_router.add_api_route(Routes.ADMIN_SDR_QUEUE_ITEM, sdr_controller.update_queue_item, methods=["PATCH"])
+api_router.add_api_route(Routes.ADMIN_SDR_SUPPRESSIONS, sdr_controller.list_suppressions, methods=["GET"])
+api_router.add_api_route(Routes.ADMIN_SDR_SUPPRESSIONS, sdr_controller.add_suppression, methods=["POST"])
+api_router.add_api_route(Routes.ADMIN_SDR_SUPPRESSION, sdr_controller.delete_suppression, methods=["DELETE"])

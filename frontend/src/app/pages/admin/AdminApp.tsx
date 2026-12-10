@@ -60,6 +60,9 @@ function AdminShell() {
             <NavLink to="/admin/opportunities" className={navLinkClass}>
               Opportunities
             </NavLink>
+            <NavLink to="/admin/sdr" className={navLinkClass}>
+              AI SDR
+            </NavLink>
             <NavLink to="/admin/users" className={navLinkClass}>
               Users
             </NavLink>
