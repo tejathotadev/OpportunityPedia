@@ -117,3 +117,67 @@ def fan_out_radar_run(
             )
 
     notification_repository.insert_many(rows)
+
+
+def notify_assignment(
+    *,
+    workspace_id: int,
+    target_user_id: int,
+    actor_user_id: int,
+    actor_name: str,
+    opportunity_id: str,
+    opportunity_title: str,
+) -> None:
+    """Notify a teammate when an opportunity is assigned/reassigned to them."""
+    if int(target_user_id) == int(actor_user_id):
+        return
+    notification_repository.insert_many(
+        [
+            {
+                "user_id": int(target_user_id),
+                "workspace_id": int(workspace_id),
+                "type": "assignment",
+                "title": f"{actor_name} assigned an opportunity to you",
+                "description": (opportunity_title or "Opportunity").strip()[:240],
+                "opportunity_id": opportunity_id,
+            }
+        ]
+    )
+
+
+def notify_outreach(
+    *,
+    workspace_id: int,
+    actor_user_id: int,
+    actor_name: str,
+    opportunity_id: str,
+    opportunity_title: str,
+    recipient_email: str,
+    assigned_to_id: int | None = None,
+) -> None:
+    """Notify the assigned owner (if different) or teammates when outreach is sent."""
+    recipients: list[int]
+    if assigned_to_id is not None and int(assigned_to_id) != int(actor_user_id):
+        recipients = [int(assigned_to_id)]
+    else:
+        recipients = [
+            uid
+            for uid in _active_workspace_member_ids(workspace_id)
+            if int(uid) != int(actor_user_id)
+        ]
+    if not recipients:
+        return
+    desc = f"{(opportunity_title or 'Opportunity').strip()} → {recipient_email}".strip()[:240]
+    notification_repository.insert_many(
+        [
+            {
+                "user_id": int(uid),
+                "workspace_id": int(workspace_id),
+                "type": "team",
+                "title": f"{actor_name} sent outreach",
+                "description": desc,
+                "opportunity_id": opportunity_id,
+            }
+            for uid in recipients
+        ]
+    )

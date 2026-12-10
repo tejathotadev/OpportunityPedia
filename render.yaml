@@ -15,11 +15,9 @@ services:
         sync: false
       - key: JWT_SECRET
         generateValue: true
-      # No sign-in yet, so the read API answers as this customer. Anyone with
-      # the URL can read the data and spend a run, so pair this with Vercel's
-      # password protection while it is non-zero.
+      # Require bearer authentication by default.
       - key: OP_PUBLIC_USER_ID
-        value: "4"
+        value: "0"
       - key: SAM_NAICS_CODES
         value: "561320"
       - key: SAM_NAICS_QUERY

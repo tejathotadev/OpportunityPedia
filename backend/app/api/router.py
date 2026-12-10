@@ -150,8 +150,8 @@ api_router.add_api_route(
 # Writes that have no storage yet answer 501 instead of 404.
 _OP_WRITES = [
     (Routes.OP_OPPORTUNITY_SAVED, op_controller.opportunity_write, ["POST"]),
-    (Routes.OP_OPPORTUNITY_NOTES, op_controller.opportunity_write, ["POST"]),
-    (Routes.OP_OPPORTUNITY_FOLLOW_UP, op_controller.opportunity_write, ["POST"]),
+    (Routes.OP_OPPORTUNITY_NOTES, op_controller.add_opportunity_note, ["POST"]),
+    (Routes.OP_OPPORTUNITY_FOLLOW_UP, op_controller.mark_follow_up, ["POST"]),
     (Routes.OP_NOTIFICATION_READ, op_controller.notification_read, ["POST"]),
     (Routes.OP_NOTIFICATIONS_READ_ALL, op_controller.notifications_read_all, ["POST"]),
     (Routes.OP_SAVED_VIEWS, op_controller.create_saved_view, ["POST"]),

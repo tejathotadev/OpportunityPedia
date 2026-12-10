@@ -354,10 +354,14 @@ def remove_customer(*, user_id: int) -> dict:
         return _customer_public(user)
 
     user_repository.mark_customer_removed(user_id)
-    radar_repository.clear_user_workspace(user_id)
     refreshed = user_repository.find_by_id(user_id)
     assert refreshed is not None
-    return _customer_public(refreshed)
+    return _customer_public(
+        {
+            **refreshed,
+            "has_gov_api_key": bool(user_repository.get_gov_api_key(user_id)),
+        }
+    )
 
 
 def restore_customer(*, user_id: int) -> dict:

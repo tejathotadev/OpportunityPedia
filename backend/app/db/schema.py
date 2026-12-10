@@ -29,3 +29,5 @@ class Tables:
     curated_opportunity_visibility = "curated_opportunity_visibility"
     workspace_smtp_settings = "workspace_smtp_settings"
     companies = "companies"
+    opportunity_crm_states = "opportunity_crm_states"
+    saved_views = "saved_views"

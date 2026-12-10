@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 import threading
 from datetime import datetime, time, timedelta, timezone
@@ -249,6 +250,10 @@ def execute_radar_run(*, user_id: int, run_id: int) -> None:
             )
 
 
+_ATS_COLLECTORS = frozenset({"greenhouse", "lever", "ashby"})
+_ATS_MAX_WORKERS = 8
+
+
 def _fetch_and_store(*, user_id: int, run_id: int) -> None:
     from app.services import naics_service
 
@@ -260,66 +265,125 @@ def _fetch_and_store(*, user_id: int, run_id: int) -> None:
     notes: list[str] = []
     boards_ok = 0
 
+    http_timeout = max(settings.RADAR_HTTP_TIMEOUT_SECONDS, 90)
+    http_headers = {"User-Agent": settings.USER_AGENT}
+
+    indexed_ats: list[tuple[int, dict]] = []
+    indexed_seq: list[tuple[int, dict]] = []
+    for idx, source in enumerate(sources):
+        if str(source.get("collector")) in _ATS_COLLECTORS:
+            indexed_ats.append((idx, source))
+        else:
+            indexed_seq.append((idx, source))
+
+    results: list[tuple[dict, list[dict], str | None] | None] = [None] * len(sources)
+
     # Anything raised here is caught by the caller, which marks the reserved
     # row failed so the status endpoint stops reporting a live scan.
-    # Full ATS catalog is 100+ boards; keep the client open for the whole scan.
-    with httpx.Client(
-        timeout=max(settings.RADAR_HTTP_TIMEOUT_SECONDS, 90),
-        headers={"User-Agent": settings.USER_AGENT},
-        follow_redirects=True,
-    ) as client:
-        for source in sources:
-            run_source = dict(source)
-            if str(run_source.get("collector")) == "sam_gov":
-                if user_gov_key:
-                    run_source["api_key"] = user_gov_key
-                if user_naics:
-                    run_source["naics_codes"] = user_naics
-            records, error = fetch_source(run_source, client)
-            name = str(source.get("name") or source.get("token"))
-            collector = str(source.get("collector"))
-            token = str(source.get("token"))
-            if error:
-                notes.append(f"{name}: {error}")
-                continue
-            boards_ok += 1
-            heat_meta = classify_by_collector(collector)
-            for record in records:
-                kind = str(record.get("record_kind") or "tender")
-                if kind == "vendor":
-                    all_vendors.append(
-                        {
-                            "provider": collector,
-                            **record,
-                        }
-                    )
-                    continue
-                warning = record.pop("collector_warning", None)
-                if warning:
-                    notes.append(f"{name}: {warning}")
-                all_jobs.append(
+    if indexed_ats:
+        tls = threading.local()
+        pool_clients: list[httpx.Client] = []
+        pool_clients_lock = threading.Lock()
+
+        def _thread_client() -> httpx.Client:
+            client = getattr(tls, "client", None)
+            if client is None:
+                client = httpx.Client(
+                    timeout=http_timeout,
+                    headers=http_headers,
+                    follow_redirects=True,
+                )
+                tls.client = client
+                with pool_clients_lock:
+                    pool_clients.append(client)
+            return client
+
+        def _fetch_ats_one(item: tuple[int, dict]) -> tuple[int, dict, list[dict], str | None]:
+            idx, source = item
+            try:
+                records, error = fetch_source(dict(source), _thread_client())
+                return idx, source, records, error
+            except Exception as exc:
+                return idx, source, [], str(exc)
+
+        try:
+            workers = min(_ATS_MAX_WORKERS, len(indexed_ats))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                for idx, source, records, error in executor.map(_fetch_ats_one, indexed_ats):
+                    results[idx] = (source, records, error)
+        finally:
+            for client in pool_clients:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+    # Keep SAM.gov (and any other non-ATS collector) sequential so API rate limits
+    # and per-call env handling remain isolated and predictable.
+    if indexed_seq:
+        with httpx.Client(
+            timeout=http_timeout,
+            headers=http_headers,
+            follow_redirects=True,
+        ) as client:
+            for idx, source in indexed_seq:
+                run_source = dict(source)
+                if str(run_source.get("collector")) == "sam_gov":
+                    if user_gov_key:
+                        run_source["api_key"] = user_gov_key
+                    if user_naics:
+                        run_source["naics_codes"] = user_naics
+                records, error = fetch_source(run_source, client)
+                results[idx] = (source, records, error)
+
+    for entry in results:
+        if entry is None:
+            continue
+        source, records, error = entry
+        name = str(source.get("name") or source.get("token"))
+        collector = str(source.get("collector"))
+        token = str(source.get("token"))
+        if error:
+            notes.append(f"{name}: {error}")
+            continue
+        boards_ok += 1
+        heat_meta = classify_by_collector(collector)
+        for record in records:
+            kind = str(record.get("record_kind") or "tender")
+            if kind == "vendor":
+                all_vendors.append(
                     {
                         "provider": collector,
-                        "board_token": record.get("board_token") or token,
-                        "board_name": record.get("board_name") or name,
-                        **{
-                            k: v
-                            for k, v in record.items()
-                            if k
-                            not in {
-                                "board_token",
-                                "board_name",
-                                "heat",
-                                "signal_type",
-                                "record_kind",
-                                "collector_warning",
-                            }
-                        },
-                        "heat": record.get("heat") or heat_meta["heat"],
-                        "signal_type": record.get("signal_type")
-                        or heat_meta["signal_type"],
+                        **record,
                     }
                 )
+                continue
+            warning = record.pop("collector_warning", None)
+            if warning:
+                notes.append(f"{name}: {warning}")
+            all_jobs.append(
+                {
+                    "provider": collector,
+                    "board_token": record.get("board_token") or token,
+                    "board_name": record.get("board_name") or name,
+                    **{
+                        k: v
+                        for k, v in record.items()
+                        if k
+                        not in {
+                            "board_token",
+                            "board_name",
+                            "heat",
+                            "signal_type",
+                            "record_kind",
+                            "collector_warning",
+                        }
+                    },
+                    "heat": record.get("heat") or heat_meta["heat"],
+                    "signal_type": record.get("signal_type")
+                    or heat_meta["signal_type"],
+                }
+            )
 
     # Read before the wipe below, so the run can distinguish "nothing changed
     # upstream" from "we just re-stored the same notices".

@@ -107,6 +107,36 @@ def map_for_user(user_id: int) -> dict[str, dict[str, Any]]:
     return {str(row["opportunity_id"]): _map(row) for row in rows}
 
 
+def count_by_company(user_id: int) -> dict[str, int]:
+    """Return company/agency_id -> assigned opportunity count across workspace."""
+    with connect_database() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT
+                    CASE
+                        WHEN oa.opportunity_id LIKE 'company:%%' THEN substring(oa.opportunity_id from 9)
+                        ELSE COALESCE(NULLIF(j.board_token, ''), oa.opportunity_id)
+                    END AS company_key,
+                    COUNT(*)::int AS cnt
+                FROM {Tables.opportunity_assignments} oa
+                LEFT JOIN (
+                    SELECT DISTINCT ON (user_id, external_job_id)
+                           user_id, external_job_id, board_token
+                    FROM {Tables.radar_jobs}
+                    WHERE user_id = %s AND external_job_id IS NOT NULL
+                ) j
+                  ON j.user_id = oa.user_id
+                 AND j.external_job_id = oa.opportunity_id
+                WHERE oa.user_id = %s
+                GROUP BY 1
+                """,
+                (user_id, user_id),
+            )
+            rows = cur.fetchall() or []
+    return {str(r["company_key"]): int(r["cnt"] or 0) for r in rows if r.get("company_key")}
+
+
 def _map(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "opportunityId": str(row["opportunity_id"]),
