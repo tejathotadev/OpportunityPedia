@@ -31,3 +31,8 @@ class Tables:
     companies = "companies"
     opportunity_crm_states = "opportunity_crm_states"
     saved_views = "saved_views"
+    sdr_companies = "sdr_companies"
+    sdr_contacts = "sdr_contacts"
+    sdr_campaigns = "sdr_campaigns"
+    sdr_outreach_queue = "sdr_outreach_queue"
+    sdr_suppression_list = "sdr_suppression_list"

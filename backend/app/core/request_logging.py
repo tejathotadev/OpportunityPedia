@@ -23,6 +23,8 @@ def configure_logging(*, level: str = "INFO") -> None:
     else:
         root.setLevel(getattr(logging, level.upper(), logging.INFO))
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 class RequestLoggingMiddleware:

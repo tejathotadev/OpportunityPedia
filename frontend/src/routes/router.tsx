@@ -49,6 +49,11 @@ const AdminOpportunitiesPage = lazy(() =>
     default: m.AdminOpportunitiesPage,
   })),
 )
+const AdminSdrPage = lazy(() =>
+  import('@/app/pages/admin/AdminSdrPage').then((m) => ({
+    default: m.AdminSdrPage,
+  })),
+)
 
 const split = (node: ReactNode) => <Suspense fallback={<RouteFallback />}>{node}</Suspense>
 
@@ -80,6 +85,7 @@ export const router = createBrowserRouter([
       { index: true, element: <Navigate to="/admin/leads" replace /> },
       { path: 'leads', element: split(<AdminLeadsPage />) },
       { path: 'opportunities', element: split(<AdminOpportunitiesPage />) },
+      { path: 'sdr', element: split(<AdminSdrPage />) },
       { path: 'users', element: split(<AdminUsersPage />) },
       { path: '*', element: <Navigate to="/admin/leads" replace /> },
     ],
