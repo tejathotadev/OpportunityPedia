@@ -706,7 +706,7 @@ def _load(user_id: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     live = {str(s.get("collector")) for s in enabled_sources()}
     jobs = [
         row
-        for row in radar_repository.list_jobs_for_user(user_id, limit=5000)
+        for row in radar_repository.list_jobs_for_user(user_id)
         if str(row.get("provider")) in live
     ]
     jobs = [
@@ -716,7 +716,7 @@ def _load(user_id: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     ]
     vendors = [
         row
-        for row in radar_repository.list_vendors_for_user(user_id, limit=5000)
+        for row in radar_repository.list_vendors_for_user(user_id)
         if str(row.get("provider")) in live
     ]
     result = (jobs, vendors)
@@ -1192,11 +1192,19 @@ def company_as_opportunity(
 
 
 def _hiring_jobs_for_company(user_id: int, token: str) -> list[dict[str, Any]]:
-    return [
-        i
-        for i in _opportunities(user_id)
-        if i.get("type") == "hiring" and i.get("companyId") == token
+    live = {str(s.get("collector")) for s in enabled_sources()}
+    rows = [
+        row
+        for row in radar_repository.list_jobs_for_company(user_id, token)
+        if str(row.get("provider")) in live
     ]
+    mapped = [map_opportunity(row) for row in rows]
+    visible = [
+        o
+        for o in mapped
+        if o.get("type") == "hiring" and o["temperature"] in _VISIBLE_TEMPERATURES
+    ]
+    return _decorate_ownership(user_id, visible)
 
 
 def _apply_hiring_facets(
@@ -1702,13 +1710,30 @@ def _company_attention_from_persisted(
 
 def list_opportunity_companies(*, user_id: int, params: Any) -> dict[str, Any]:
     """Company-first Opportunities index. Counts respect title_match + detected + filters."""
-    # Rollups are refreshed when Radar finishes; avoid blocking the index on upsert.
-    live_hiring = [i for i in _opportunities(user_id) if i.get("type") == "hiring"]
-    if live_hiring:
-        items = filter_opportunities(live_hiring, params)
-        rows = _rollup_companies(items)
+    has_job_level_filter = bool(
+        _one_of(params, "q")
+        or _one_of(params, "title_match")
+        or _list_of(params, "location")
+        or _list_of(params, "industry")
+        or _int_of(params, "deadline_within_days")
+        or _list_of(params, "source")
+        or _list_of(params, "temperature")
+        or _list_of(params, "type")
+    )
+    persisted = _company_rows_from_persisted(user_id) if not has_job_level_filter else []
+    if persisted:
+        rows = _filter_persisted_company_rows(
+            persisted,
+            countries=_list_of(params, "country") or None,
+            detected_within_days=_int_of(params, "detected_within_days"),
+        )
     else:
-        rows = _company_rows_from_persisted(user_id)
+        live_hiring = [i for i in _opportunities(user_id) if i.get("type") == "hiring"]
+        if live_hiring:
+            items = filter_opportunities(live_hiring, params)
+            rows = _rollup_companies(items)
+        else:
+            rows = _company_rows_from_persisted(user_id)
 
     company_q = _one_of(params, "company_q")
     if company_q:
@@ -1752,11 +1777,18 @@ def source_url_for(*, user_id: int, opportunity_id: str) -> str | None:
         )
         return str(curated.get("sourceUrl") or "") or None if curated else None
 
-    jobs, _ = _load(user_id)
-    for row in jobs:
-        row_id = str(row.get("external_job_id") or row.get("id") or "")
-        if row_id == wanted:
-            return str(row.get("url") or "") or None
+    live = {str(s.get("collector")) for s in enabled_sources()}
+    row = radar_repository.get_job_for_user(user_id, wanted)
+    if row and str(row.get("provider")) in live:
+        return str(row.get("url") or "") or None
+    try:
+        from app.repositories import opportunity_detail_repository
+
+        detail_row = opportunity_detail_repository.get_for_user(user_id, wanted)
+        if detail_row and str(detail_row.get("provider") or "sam_gov") in live:
+            return str(detail_row.get("url") or "") or None
+    except Exception:
+        pass
     return None
 
 
@@ -1774,23 +1806,44 @@ def get_opportunity(*, user_id: int, opportunity_id: str) -> dict[str, Any] | No
         )
         return _decorate_ownership(user_id, [curated])[0] if curated else None
 
-    jobs, vendors = _load(user_id)
-    mapped = _decorate_ownership(user_id, [map_opportunity(row) for row in jobs])
-    found = next((item for item in mapped if item["id"] == wanted), None)
-    if found:
-        matched = match_vendors_to_tenders(
-            [
-                {
-                    **found,
-                    "agency_name": found["companyName"],
-                    "naics": found.get("naics"),
-                    "category": found["industry"],
-                }
-            ],
-            vendors,
-        )
-        suggested = matched[0].get("suggested_vendors") if matched else []
-        return {**found, "suggestedVendors": [_map_suggested_vendor(v) for v in suggested or []]}
+    live = {str(s.get("collector")) for s in enabled_sources()}
+    row = radar_repository.get_job_for_user(user_id, wanted)
+    if not row:
+        try:
+            from app.repositories import opportunity_detail_repository
+
+            detail_row = opportunity_detail_repository.get_for_user(user_id, wanted)
+            if detail_row and str(detail_row.get("provider") or "sam_gov") == "sam_gov":
+                row = detail_row
+        except Exception:
+            row = None
+
+    if row and str(row.get("provider")) in live:
+        row = _overlay_sam_detail_fields(user_id, [row])[0]
+        mapped_item = map_opportunity(row)
+        if mapped_item["temperature"] in _VISIBLE_TEMPERATURES:
+            found = _decorate_ownership(user_id, [mapped_item])[0]
+            vendors = [
+                v
+                for v in radar_repository.list_vendors_for_user(user_id)
+                if str(v.get("provider")) in live
+            ]
+            matched = match_vendors_to_tenders(
+                [
+                    {
+                        **found,
+                        "agency_name": found["companyName"],
+                        "naics": found.get("naics"),
+                        "category": found["industry"],
+                    }
+                ],
+                vendors,
+            )
+            suggested = matched[0].get("suggested_vendors") if matched else []
+            return {
+                **found,
+                "suggestedVendors": [_map_suggested_vendor(v) for v in suggested or []],
+            }
 
     # Commercial table may request the employer token directly.
     company = company_as_opportunity(user_id=user_id, company_id=wanted)
@@ -1801,56 +1854,46 @@ def get_opportunity(*, user_id: int, opportunity_id: str) -> dict[str, Any] | No
 
 
 def _agency_rollup(user_id: int) -> list[dict[str, Any]]:
-    """Each buying agency becomes an OP vendor row with its tender roll-up."""
-    items = _opportunities(user_id)
-    industries: dict[str, Counter] = defaultdict(Counter)
-    locations: dict[str, Counter] = defaultdict(Counter)
-    for item in items:
-        industries[item["companyId"]][item["industry"]] += 1
-        locations[item["companyId"]][item["location"]] += 1
+    """Each buying agency / employer becomes an OP vendor row with its roll-up."""
+    cache = get_request_cache()
+    cache_key = f"op_agency_rollup:{user_id}"
+    hit = cache.get(cache_key)
+    if hit is not None:
+        return hit
 
-    by_token: dict[str, dict[str, Any]] = {}
-    for item in items:
-        token = item["companyId"]
-        row = by_token.get(token)
-        if not row:
-            # An agency buys across states and categories; show its most common.
-            location = locations[token].most_common(1)[0][0]
-            row = {
-                "id": token,
-                "name": item["companyName"],
-                "industry": industries[token].most_common(1)[0][0],
+    live = sorted({str(s.get("collector")) for s in enabled_sources()})
+    sql_rows = radar_repository.list_agency_rollup_rows(user_id, live)
+    rows: list[dict[str, Any]] = []
+    for r in sql_rows:
+        very_hot = int(r.get("very_hot") or 0)
+        hot = int(r.get("hot") or 0)
+        is_hiring = bool(r.get("is_hiring"))
+        location = str(r.get("location") or "United States")
+        rows.append(
+            {
+                "id": str(r["company_id"]),
+                "name": str(r["company_name"]),
+                "industry": str(r.get("industry") or ("Hiring" if is_hiring else "Employment Services")),
                 "location": location,
                 "headquarters": location,
                 "vendorStatus": "prospective",
                 "description": (
                     "Employer publishing open roles on a public job board."
-                    if item["type"] == "hiring"
+                    if is_hiring
                     else "Federal buying agency publishing notices on a "
                     "government procurement portal."
                 ),
-                "activeOpportunities": 0,
-                "veryHot": 0,
-                "hot": 0,
+                "activeOpportunities": int(r.get("active_opportunities") or 0),
+                "veryHot": very_hot,
+                "hot": hot,
                 "assignedOpportunities": 0,
                 "teamContacts": 0,
-                "highestTemperature": None,
-                "lastActivityAt": None,
+                "highestTemperature": "very_hot" if very_hot > 0 else "hot",
+                "lastActivityAt": _iso(r.get("last_activity_at")),
             }
-            by_token[token] = row
-        row["activeOpportunities"] += 1
-        if item["temperature"] == "very_hot":
-            row["veryHot"] += 1
-        else:
-            row["hot"] += 1
-        if row["highestTemperature"] is None or _TEMPERATURE_ORDER.get(
-            item["temperature"], 9
-        ) < _TEMPERATURE_ORDER.get(row["highestTemperature"], 9):
-            row["highestTemperature"] = item["temperature"]
-        detected = item.get("detectedAt")
-        if detected and (row["lastActivityAt"] is None or detected > row["lastActivityAt"]):
-            row["lastActivityAt"] = detected
-    return sorted(by_token.values(), key=lambda r: (-r["activeOpportunities"], r["name"].lower()))
+        )
+    cache[cache_key] = rows
+    return rows
 
 
 def list_vendors(*, user_id: int, params: Any) -> dict[str, Any]:
@@ -2336,6 +2379,19 @@ def assign_opportunity(
     actor_pk = int(actor_id if actor_id is not None else user_id)
     target_pk = int(assignee_id) if assignee_id is not None else actor_pk
 
+    actor = user_repository.find_by_id(actor_pk) or {}
+    actor_seat = str(actor.get("seat_role") or "owner").strip().lower()
+    existing_assignment = assignment_repository.get(user_id=user_id, opportunity_id=wanted)
+    already_owned_by_other = bool(
+        existing_assignment
+        and str(existing_assignment.get("assignedToId") or "") not in {"", str(actor_pk)}
+    )
+    if (target_pk != actor_pk or already_owned_by_other) and actor_seat != "owner":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the workspace owner can assign or reassign opportunities to teammates",
+        )
+
     workspace_id = user_id
     try:
         seats = user_repository.list_workspace_members(workspace_id)
@@ -2351,7 +2407,6 @@ def assign_opportunity(
 
     target = user_repository.find_by_id(target_pk) or {}
     target_name = str(target.get("name") or "Teammate")
-    actor = user_repository.find_by_id(actor_pk) or {}
     actor_name = str(actor.get("name") or "You")
     title = found.get("title") or found.get("companyName") or wanted
     if target_pk == actor_pk:
@@ -2540,16 +2595,19 @@ def send_outreach(*, user_id: int, payload: dict[str, Any], actor_id: int | None
     if not opportunity:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Opportunity not found")
 
-    user = user_repository.find_by_id(user_id) or {}
-    sender_name = str(user.get("name") or "User")
-    sender_company = str(user.get("company") or "").strip()
-    sender_email = from_email or str(user.get("email") or "")
+    actor_pk = int(actor_id if actor_id is not None else user_id)
+    actor = user_repository.find_by_id(actor_pk) or user_repository.find_by_id(user_id) or {}
+    owner = user_repository.find_by_id(user_id) or actor
+    sender_name = str(actor.get("name") or owner.get("name") or "User")
+    sender_company = str(actor.get("company") or owner.get("company") or "").strip()
+    sender_email = from_email or str(actor.get("email") or owner.get("email") or "")
     if not sender_email:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Sender email required")
 
+    from app.db.connection import transaction
     from app.services import workspace_service
 
-    workspace_id = user_repository.resolve_workspace_id(user) or user_id
+    workspace_id = user_repository.resolve_workspace_id(owner) or user_id
     smtp_override = workspace_service.load_outreach_smtp(workspace_id)
 
     if not smtp_override and not email_service.email_configured():
@@ -2593,41 +2651,147 @@ def send_outreach(*, user_id: int, payload: dict[str, Any], actor_id: int | None
             detail="Email could not be delivered",
         ) from exc
 
-    outreach = outreach_repository.create_outreach(
-        user_id=user_id,
-        opportunity_id=opportunity_id,
-        opportunity_title=opportunity.get("title"),
-        company_name=opportunity.get("companyName"),
-        sender_email=sender_email,
-        sender_name=sender_name,
-        recipient_email=to_email,
-        subject=subject,
-        body=body,
-        channel=channel,
-        status=send_status,
-        error_detail=error_detail,
-        matched_count=opportunity.get("signalCount"),
-        hiring_filters=opportunity.get("hiringFilters"),
-    )
+    with transaction() as conn:
+        outreach = outreach_repository.create_outreach(
+            user_id=user_id,
+            opportunity_id=opportunity_id,
+            opportunity_title=opportunity.get("title"),
+            company_name=opportunity.get("companyName"),
+            sender_email=sender_email,
+            sender_name=sender_name,
+            recipient_email=to_email,
+            subject=subject,
+            body=body,
+            channel=channel,
+            status=send_status,
+            error_detail=error_detail,
+            matched_count=opportunity.get("signalCount"),
+            hiring_filters=opportunity.get("hiringFilters"),
+            conn=conn,
+        )
 
-    outreach_repository.create_activity(
-        user_id=user_id,
-        opportunity_id=opportunity_id,
-        opportunity_title=opportunity.get("title"),
-        type="contacted",
-        actor_id=int(actor_id if actor_id is not None else user_id),
-        actor_name=sender_name,
-        message=f"{sender_name} sent outreach to {to_email}",
-        detail=subject,
-        channel=channel,
-    )
+        outreach_repository.create_activity(
+            user_id=user_id,
+            opportunity_id=opportunity_id,
+            opportunity_title=opportunity.get("title"),
+            type="contacted",
+            actor_id=actor_pk,
+            actor_name=sender_name,
+            message=f"{sender_name} sent outreach to {to_email}",
+            detail=subject,
+            channel=channel,
+            conn=conn,
+        )
 
     updated = {
         **opportunity,
         "outreachStatus": "contacted",
         "lastContactedAt": outreach.get("sentAt"),
-        "lastContactedById": str(actor_id if actor_id is not None else user_id),
+        "lastContactedById": str(actor_pk),
         "lastContactedByName": sender_name,
         "lastContactChannel": channel,
     }
     return {"outreach": outreach, "opportunity": updated}
+
+
+def global_search(
+    *, user_id: int, term: str, limit: int = 10
+) -> dict[str, Any]:
+    """Search workspace opportunities, curated signals, and companies/agencies."""
+    cleaned = str(term or "").strip()
+    if not cleaned:
+        return {"opportunities": [], "companies": []}
+
+    cap = max(1, min(int(limit), 50))
+    needle = cleaned.lower()
+
+    # 1. Opportunities: SQL-backed search across radar_jobs + released curated items.
+    live = {str(s.get("collector")) for s in enabled_sources()}
+    radar_items: list[dict[str, Any]] = []
+    try:
+        rows, _ = radar_repository.query_jobs_page(
+            user_id=user_id,
+            providers=_providers_for_sources(None, live),
+            heats=["VERY_HOT", "HOT"],
+            search=cleaned,
+            limit=cap,
+            offset=0,
+        )
+        rows = _overlay_sam_detail_fields(user_id, rows)
+        radar_items = [
+            o
+            for o in (map_opportunity(row) for row in rows)
+            if o["temperature"] in _VISIBLE_TEMPERATURES
+        ]
+    except Exception:
+        radar_items = [
+            o
+            for o in _opportunities(user_id)
+            if _matches_search(o, cleaned)
+        ][:cap]
+
+    curated_items = [
+        item
+        for item in _released_curated(user_id)
+        if _matches_search(item, cleaned)
+    ][:cap]
+
+    combined_opps: list[dict[str, Any]] = []
+    seen_opp_ids: set[str] = set()
+    for item in [*curated_items, *_decorate_ownership(user_id, radar_items)]:
+        oid = str(item.get("id") or "")
+        if not oid or oid in seen_opp_ids:
+            continue
+        seen_opp_ids.add(oid)
+        combined_opps.append(item)
+        if len(combined_opps) >= cap:
+            break
+
+    # 2. Companies / agencies (Vendor shape used by GlobalSearch UI).
+    companies: list[dict[str, Any]] = []
+    seen_company_ids: set[str] = set()
+    for row in _agency_rollup(user_id):
+        haystack = f"{row.get('name') or ''} {row.get('industry') or ''} {row.get('location') or ''}".lower()
+        if needle in haystack:
+            cid = str(row.get("id") or "")
+            if cid and cid not in seen_company_ids:
+                seen_company_ids.add(cid)
+                companies.append(row)
+                if len(companies) >= cap:
+                    break
+
+    if len(companies) < cap:
+        for row in _company_rows_from_persisted(user_id):
+            cid = str(row.get("companyId") or "")
+            if not cid or cid in seen_company_ids:
+                continue
+            name = str(row.get("companyName") or cid)
+            industry = str(row.get("industry") or "Hiring")
+            location = str(row.get("location") or "—")
+            if needle in f"{name} {industry} {location}".lower():
+                seen_company_ids.add(cid)
+                companies.append(
+                    {
+                        "id": cid,
+                        "name": name,
+                        "industry": industry,
+                        "location": location,
+                        "headquarters": location,
+                        "vendorStatus": "prospective",
+                        "description": "Employer publishing open roles on a public job board.",
+                        "activeOpportunities": int(row.get("matchingCount") or 0),
+                        "veryHot": int(row.get("veryHot") or 0),
+                        "hot": int(row.get("hot") or 0),
+                        "assignedOpportunities": 0,
+                        "teamContacts": 0,
+                        "highestTemperature": row.get("highestTemperature") or "hot",
+                        "lastActivityAt": row.get("lastDetectedAt"),
+                    }
+                )
+                if len(companies) >= cap:
+                    break
+
+    return {
+        "opportunities": combined_opps,
+        "companies": companies,
+    }

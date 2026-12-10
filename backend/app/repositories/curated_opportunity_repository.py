@@ -31,19 +31,25 @@ def _as_list(value: Any) -> list[str]:
     return []
 
 
-def _workspace_had_successful_radar(cur, workspace_id: int) -> bool:
-    """True if this workspace owner has at least one successful Radar run."""
+def _workspace_had_successful_radar(_cur, workspace_id: int) -> bool:
+    """True if this workspace owner has at least one successful Radar run.
+
+    Runs on a separate read connection so a query error never aborts an outer
+    write transaction.
+    """
     try:
-        cur.execute(
-            f"""
-            SELECT 1
-            FROM {Tables.radar_runs}
-            WHERE user_id = %s AND status = 'ok'
-            LIMIT 1
-            """,
-            (int(workspace_id),),
-        )
-        return cur.fetchone() is not None
+        with connect_database() as read_conn:
+            with read_conn.cursor() as read_cur:
+                read_cur.execute(
+                    f"""
+                    SELECT 1
+                    FROM {Tables.radar_runs}
+                    WHERE user_id = %s AND status = 'ok'
+                    LIMIT 1
+                    """,
+                    (int(workspace_id),),
+                )
+                return read_cur.fetchone() is not None
     except Exception:
         return False
 

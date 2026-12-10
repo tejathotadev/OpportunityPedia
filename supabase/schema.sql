@@ -428,6 +428,116 @@ create trigger trg_company_hiring_signals_updated_at
   for each row execute function public.set_updated_at();
 
 -- ---------------------------------------------------------------------------
+-- companies: centralized commercial company catalog (shared labels)
+-- ---------------------------------------------------------------------------
+create table if not exists public.companies (
+  company_id            text primary key,
+  company_name          text not null,
+  company_type          text not null default 'unknown',
+  tier                  text not null default 'unknown',
+  industry              text not null default 'Other',
+  team_breakdown        jsonb not null default '[]'::jsonb,
+  classified_at         timestamptz,
+  classification_model  text,
+  created_at            timestamptz not null default now(),
+  updated_at            timestamptz not null default now(),
+  constraint ck_companies_company_type
+    check (company_type in ('product', 'service', 'mixed', 'unknown')),
+  constraint ck_companies_tier
+    check (tier in ('mnc', 'tier1', 'tier2', 'startup', 'unknown'))
+);
+
+create index if not exists ix_companies_industry on public.companies (industry);
+create index if not exists ix_companies_type on public.companies (company_type);
+create index if not exists ix_companies_tier on public.companies (tier);
+
+drop trigger if exists trg_companies_updated_at on public.companies;
+create trigger trg_companies_updated_at
+  before update on public.companies
+  for each row execute function public.set_updated_at();
+
+-- ---------------------------------------------------------------------------
+-- app_notifications: per-user in-app notifications
+-- ---------------------------------------------------------------------------
+create table if not exists public.app_notifications (
+  id              uuid primary key default gen_random_uuid(),
+  user_id         bigint not null references public.users (id) on delete cascade,
+  workspace_id    bigint not null,
+  type            text not null,
+  title           text not null,
+  description     text not null default '',
+  opportunity_id  text,
+  action          text,
+  read_at         timestamptz,
+  created_at      timestamptz not null default now()
+);
+
+create index if not exists app_notifications_user_unread_idx
+  on public.app_notifications (user_id, created_at desc)
+  where read_at is null;
+
+create index if not exists app_notifications_user_created_idx
+  on public.app_notifications (user_id, created_at desc);
+
+-- ---------------------------------------------------------------------------
+-- curated_opportunities & visibility: admin-curated signals gated on Radar
+-- ---------------------------------------------------------------------------
+create table if not exists public.curated_opportunities (
+  id                    uuid primary key default gen_random_uuid(),
+  category              text not null check (category in ('commercial', 'government')),
+  opportunity_type      text not null,
+  company               text not null default '',
+  title                 text not null,
+  location              text not null default '',
+  engagement            text,
+  duration              text,
+  openings              integer,
+  experience            text,
+  skills                jsonb not null default '[]'::jsonb,
+  technologies          jsonb not null default '[]'::jsonb,
+  vendor_looking_for    text,
+  partnership_model     text,
+  client_industry       text,
+  candidate_requirement text,
+  contact_name          text,
+  contact_email         text,
+  source                text not null default 'LinkedIn',
+  source_url            text,
+  priority              text not null default 'very_hot'
+                          check (priority = 'very_hot'),
+  description           text not null default '',
+  detected_at           timestamptz not null default now(),
+  status                text not null default 'active'
+                          check (status in ('active', 'archived')),
+  payload               jsonb not null default '{}'::jsonb,
+  created_by            bigint references public.users (id) on delete set null,
+  created_at            timestamptz not null default now(),
+  updated_at            timestamptz not null default now()
+);
+
+create index if not exists curated_opportunities_status_detected_idx
+  on public.curated_opportunities (status, detected_at desc);
+
+create index if not exists curated_opportunities_category_idx
+  on public.curated_opportunities (category, status);
+
+create table if not exists public.curated_opportunity_visibility (
+  opportunity_id  uuid not null
+                    references public.curated_opportunities (id) on delete cascade,
+  workspace_id    bigint not null references public.users (id) on delete cascade,
+  released_at     timestamptz,
+  created_at      timestamptz not null default now(),
+  primary key (opportunity_id, workspace_id)
+);
+
+create index if not exists curated_opportunity_visibility_workspace_idx
+  on public.curated_opportunity_visibility (workspace_id);
+
+create index if not exists curated_opportunity_visibility_pending_idx
+  on public.curated_opportunity_visibility (workspace_id)
+  where released_at is null;
+
+-- ---------------------------------------------------------------------------
 -- workspace_smtp_settings: customer company SMTP for outreach
 -- ---------------------------------------------------------------------------
 create table if not exists public.workspace_smtp_settings (
@@ -463,4 +573,8 @@ alter table public.radar_runs enable row level security;
 alter table public.radar_jobs enable row level security;
 alter table public.radar_vendors enable row level security;
 alter table public.schema_migrations enable row level security;
+alter table public.companies enable row level security;
+alter table public.app_notifications enable row level security;
+alter table public.curated_opportunities enable row level security;
+alter table public.curated_opportunity_visibility enable row level security;
 alter table public.workspace_smtp_settings enable row level security;

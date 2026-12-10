@@ -66,9 +66,22 @@ def verify_payment(
     payment = payment_repository.find_by_id(payment_id)
     if not payment:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Payment not found")
-    stored_order = payment.get("provider_order_id") or ""
-    if stored_order and stored_order != razorpay_order_id:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Order mismatch")
+    stored_order = str(payment.get("provider_order_id") or "").strip()
+    incoming_order = str(razorpay_order_id or "").strip()
+    if not stored_order or stored_order != incoming_order:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Order missing or mismatched",
+        )
+    if str(payment.get("status") or "").strip().lower() == "paid":
+        stored_pid = str(payment.get("provider_payment_id") or "").strip()
+        incoming_pid = str(razorpay_payment_id or "").strip()
+        if stored_pid and incoming_pid and stored_pid != incoming_pid:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Payment already completed",
+            )
+        return {"status": "paid", "payment_id": payment_id, "already_paid": True}
     client = _client()
     try:
         client.utility.verify_payment_signature(
